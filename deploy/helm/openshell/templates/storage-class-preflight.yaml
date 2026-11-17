@@ -1,10 +1,11 @@
+{{- include "openshell.resolveValues" . -}}
 {{/*
 SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 SPDX-License-Identifier: Apache-2.0
 */}}
-{{- if and .Release.IsInstall .Values.storageClass.preflight.enabled
+{{- if and .Release.IsInstall .Values.gateway.storageClass.preflight.enabled
     (eq (include "openshell.workloadKind" .) "statefulset")
-    (not .Values.server.dataStorageClass) }}
+    (not .Values.gateway.dataStorageClass) }}
 {{- $classes := lookup "storage.k8s.io/v1" "StorageClass" "" "" }}
 {{/* Offline Helm renders return an empty map. A live list has an items field. */}}
 {{- if hasKey $classes "items" }}
