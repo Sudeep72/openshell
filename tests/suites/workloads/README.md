@@ -12,9 +12,9 @@ and may only work on some drivers. The crate also builds the
 
 Each workload has its own image, built from `<workload>/Dockerfile` on a base
 pinned by digest, with the `sandbox` user (uid and gid 1000) that the testkit
-base policy runs as. The tmachine `ubuntu-docker-rootful-workloads`
-environment builds the images during setup
-(`tests/tmachine/ansible/playbooks/workloads.yaml`) and names each in an
+base policy runs as. The tmachine `ubuntu-k3s-workloads` environment builds the
+images during setup (`tests/tmachine/ansible/playbooks/workloads.yaml`), stages
+them for K3s to auto-import into containerd, and names each in an
 `OPENSHELL_TEST_WORKLOAD_<NAME>_IMAGE` variable. The tests need no network.
 
 ## Running it
@@ -23,16 +23,16 @@ In a tmachine VM, as CI does with the `test:e2e:workloads` label:
 
 ```shell
 nix run .#openshell-test-runner -- run \
-  --environment ubuntu-docker-rootful-workloads --installer deb \
+  --environment ubuntu-k3s-workloads --installer k3s \
   --family workloads
 ```
 
-Against a local Docker gateway:
+Against a local gateway whose runtime already has the workload image loaded:
 
 ```shell
 docker build -t localhost/openshell/workload-make:dev tests/suites/workloads/make
 OPENSHELL_TEST_WORKLOAD_MAKE_IMAGE=localhost/openshell/workload-make:dev \
-  e2e/with-docker-gateway.sh cargo nextest run --locked \
+  cargo nextest run --locked \
     --manifest-path tests/suites/workloads/Cargo.toml --test-threads 1
 ```
 

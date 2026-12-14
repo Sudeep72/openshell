@@ -1,12 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Build the workloads suite's images (tests/suites/workloads) into the
-# environment's container engine and publish their names. Environment setup
-# applies this once and caches the disk, keyed on the Dockerfiles, so the tests
-# need no network.
+# Build the workloads suite's images (tests/suites/workloads) and stage them
+# for K3s to auto-import into containerd on boot, then publish their names.
+# Environment setup applies this once and caches the disk, keyed on the
+# Dockerfiles, so the tests need no network.
+#
+# k3s.yaml leaves K3s stopped with no cluster credentials so the cached disk
+# stays credential-free; keep it stopped and write tarballs under
+# /var/lib/rancher/k3s/agent/images, which K3s imports on every start.
 ---
 - name: Workload images for tests
   hosts: all
+  become: true
   gather_facts: false
   vars:
     workloads:
@@ -18,42 +23,71 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
-    - name: Read the container engine command
-      ansible.builtin.slurp:
-        src: /etc/openshell-test/env.d/container-engine.env
-      register: container_engine_env
+    - name: Install Podman for building workload images
+      ansible.builtin.apt:
+        name: podman
+        state: present
+        update_cache: true
 
-    - name: Parse the container engine command
-      ansible.builtin.set_fact:
-        container_engine: >-
-          {{ (container_engine_env.content | b64decode
-             | regex_search('^OPENSHELL_TEST_CONTAINER_ENGINE=(.+)$', '\1', multiline=True)
-             | first | trim) | split }}
-
-    - name: Create workload build directories
-      become: true
+    - name: Create workload build and K3s airgap image directories
       ansible.builtin.file:
-        path: "/var/lib/openshell-test/workloads/{{ item.name }}"
+        path: "{{ item }}"
         state: directory
         mode: "0755"
-      loop: "{{ workloads }}"
+      loop: >-
+        {{ ['/var/lib/rancher/k3s/agent/images']
+           + (workloads | map(attribute='name')
+              | map('regex_replace', '^', '/var/lib/openshell-test/workloads/') | list) }}
 
     - name: Copy workload Dockerfiles
-      become: true
       ansible.builtin.copy:
         src: "{{ item.dockerfile }}"
         dest: "/var/lib/openshell-test/workloads/{{ item.name }}/Dockerfile"
         mode: "0644"
       loop: "{{ workloads }}"
 
-    # Docker runs with become so setup works even if the SSH ControlMaster
-    # predates adding tmachine to the docker group; rootless Podman must run as
-    # tmachine, and rootful Podman already prefixes sudo -n.
     - name: Build workload images
-      become: "{{ container_engine == ['docker'] }}"
       ansible.builtin.command:
-        argv: "{{ container_engine + ['build', '--tag', item.image, '/var/lib/openshell-test/workloads/' ~ item.name] }}"
+        argv:
+          - podman
+          - build
+          - --network=host
+          - --tag
+          - "{{ item.image }}"
+          - "/var/lib/openshell-test/workloads/{{ item.name }}"
       loop: "{{ workloads }}"
+      register: workload_image_build
+      until: workload_image_build.rc == 0
+      retries: 3
+      delay: 10
+      changed_when: true
+
+    - name: Remove stale K3s workload image archives
+      ansible.builtin.file:
+        path: "/var/lib/rancher/k3s/agent/images/workload-{{ item.name }}.tar"
+        state: absent
+      loop: "{{ workloads }}"
+
+    - name: Export workload images for K3s auto-import
+      ansible.builtin.command:
+        argv:
+          - podman
+          - save
+          - --format
+          - docker-archive
+          - --output
+          - "/var/lib/rancher/k3s/agent/images/workload-{{ item.name }}.tar"
+          - "{{ item.image }}"
+      loop: "{{ workloads }}"
+      changed_when: true
+
+    - name: Prune Podman build storage
+      ansible.builtin.command:
+        argv:
+          - podman
+          - rmi
+          - --all
+          - --force
       changed_when: true
 
     - name: Publish the workload image variables

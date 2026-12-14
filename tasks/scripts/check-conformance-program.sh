@@ -24,7 +24,7 @@ program_manifests=(
     "${program_suites[@]}"
     "continuity:openshell-continuity"
 )
-manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml)
+manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml "${suites}/destructive/Cargo.toml")
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 

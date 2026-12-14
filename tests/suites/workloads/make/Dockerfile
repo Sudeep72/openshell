@@ -11,7 +11,8 @@ RUN apt-get update \
     && if getent passwd ubuntu >/dev/null; then userdel ubuntu; fi \
     && if getent group ubuntu >/dev/null; then groupdel ubuntu; fi \
     && groupadd --gid 1000 sandbox \
-    && useradd --uid 1000 --gid sandbox --create-home --home-dir /sandbox --shell /bin/bash sandbox
+    && useradd --uid 1000 --gid sandbox --create-home --home-dir /sandbox --shell /bin/bash sandbox \
+    && install -d -o sandbox -g sandbox /sandbox/project
 
 # make's built-in rule compiles hello.c into hello.
 COPY --chown=sandbox:sandbox <<'EOF' /sandbox/project/Makefile
