@@ -14,20 +14,19 @@ RUN apt-get update \
     && useradd --uid 1000 --gid sandbox --create-home --home-dir /sandbox --shell /bin/bash sandbox \
     && install -d -o sandbox -g sandbox /sandbox/project
 
-# make's built-in rule compiles hello.c into hello.
-COPY --chown=sandbox:sandbox <<'EOF' /sandbox/project/Makefile
-CFLAGS = -O2 -Wall -Werror
-hello: hello.c
-EOF
-
-COPY --chown=sandbox:sandbox <<'EOF' /sandbox/project/hello.c
-#include <stdio.h>
-
-int main(void) {
-    printf("hello from make\n");
-    return 0;
-}
-EOF
-
 WORKDIR /sandbox
 USER sandbox:sandbox
+
+# make's built-in rule compiles hello.c into hello.
+RUN printf '%s\n' \
+        'CFLAGS = -O2 -Wall -Werror' \
+        'hello: hello.c' \
+        > /sandbox/project/Makefile \
+    && printf '%s\n' \
+        '#include <stdio.h>' \
+        '' \
+        'int main(void) {' \
+        '    printf("hello from make\n");' \
+        '    return 0;' \
+        '}' \
+        > /sandbox/project/hello.c
