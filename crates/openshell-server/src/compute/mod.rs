@@ -2298,7 +2298,7 @@ impl ComputeRuntime {
             return Err(self
                 .compensate_failed_create(&sandbox, lifecycle_guard, Some(sandbox_guard), status)
                 .await);
-        } else if self.supports_sandbox_authentication() {
+        } else if !runtime_identity.is_empty() {
             let persisted = self
                 .persist_runtime_binding(
                     &sandbox_id,
@@ -3160,7 +3160,7 @@ impl ComputeRuntime {
                         .await);
                 }
                 let sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
-                let latest = if self.supports_sandbox_authentication() {
+                let latest = if !runtime_identity.is_empty() {
                     let driver_name = self.configured_driver_name().to_string();
                     let persisted = self
                         .persist_runtime_binding(
@@ -4901,17 +4901,17 @@ impl ComputeRuntime {
                 Ok((response, settled)) => {
                     let sandbox = settled;
                     let mut recovered_sandbox = sandbox.clone();
-                    if self.supports_sandbox_authentication() {
-                        let runtime_identity = response.into_inner().runtime_identity;
-                        if runtime_identity.is_empty() {
-                            warn!(
-                                sandbox_id = %sandbox.object_id(),
-                                "Compute driver returned an empty runtime identity during startup recovery"
-                            );
-                            authentication_failed(sandbox.object_id());
-                            failed += 1;
-                            continue;
-                        }
+                    let runtime_identity = response.into_inner().runtime_identity;
+                    if self.supports_sandbox_authentication() && runtime_identity.is_empty() {
+                        warn!(
+                            sandbox_id = %sandbox.object_id(),
+                            "Compute driver returned an empty runtime identity during startup recovery"
+                        );
+                        authentication_failed(sandbox.object_id());
+                        failed += 1;
+                        continue;
+                    }
+                    if !runtime_identity.is_empty() {
                         match self
                             .persist_runtime_binding(
                                 &sandbox_id,
@@ -5734,12 +5734,10 @@ impl ComputeRuntime {
                     .await;
             }
         };
-        if self.supports_sandbox_authentication() {
-            if response.runtime_identity.is_empty() {
-                return Err(
-                    "compute driver returned an empty runtime identity after restart".into(),
-                );
-            }
+        if self.supports_sandbox_authentication() && response.runtime_identity.is_empty() {
+            return Err("compute driver returned an empty runtime identity after restart".into());
+        }
+        if !response.runtime_identity.is_empty() {
             self.persist_runtime_binding(
                 sandbox_id,
                 &settled,
@@ -11668,6 +11666,45 @@ mod tests {
             .unwrap()
             .expect("failed durable transition must retain the original record");
         assert_eq!(retained.phase(), SandboxPhase::Provisioning as i32);
+    }
+
+    #[tokio::test]
+    async fn runtime_binding_without_driver_authentication_survives_create_and_start() {
+        let driver = ControlledDriver::new();
+        driver.set_runtime_identity("created-runtime");
+        let runtime = test_runtime(driver.clone()).await;
+        assert!(!runtime.supports_sandbox_authentication());
+        let sandbox = sandbox_record(
+            "runtime-binding",
+            "runtime-binding",
+            SandboxPhase::Provisioning,
+        );
+        runtime
+            .create_sandbox(sandbox.clone(), None, false)
+            .await
+            .unwrap();
+        let mut stored = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sandbox_compute_runtime_identity(&stored), "created-runtime");
+        stored.status.as_mut().unwrap().phase = SandboxPhase::Stopped as i32;
+        runtime.store.put_message(&stored).await.unwrap();
+        driver.set_runtime_identity("started-runtime");
+        let started = runtime
+            .start_sandbox("default", sandbox.object_name())
+            .await
+            .unwrap();
+        assert_eq!(
+            sandbox_compute_runtime_identity(&started),
+            "started-runtime"
+        );
+        assert_eq!(
+            driver.start_expected_runtime_identities(),
+            vec!["created-runtime".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -19156,38 +19193,40 @@ mod tests {
 
     #[tokio::test]
     async fn start_persisted_sandboxes_preserves_and_updates_runtime_binding() {
-        let driver = ControlledDriver::new();
-        driver.set_runtime_identity("new-runtime-identity");
-        let mut runtime =
-            test_runtime_with_gateway_managed_lifecycle(driver.clone(), "arbitrary").await;
-        enable_runtime_identity_binding(&mut runtime);
-        let mut sandbox = sandbox_record("sb-1", "sandbox", SandboxPhase::Ready);
-        set_compute_runtime_binding(&mut sandbox, "previous-runtime-identity");
-        runtime.store.put_message(&sandbox).await.unwrap();
+        for driver_authentication in [true, false] {
+            let driver = ControlledDriver::new();
+            driver.set_runtime_identity("new-runtime-identity");
+            let mut runtime =
+                test_runtime_with_gateway_managed_lifecycle(driver.clone(), "arbitrary").await;
+            runtime.driver_info.supports_sandbox_authentication = driver_authentication;
+            let mut sandbox = sandbox_record("sb-1", "sandbox", SandboxPhase::Ready);
+            set_compute_runtime_binding(&mut sandbox, "previous-runtime-identity");
+            runtime.store.put_message(&sandbox).await.unwrap();
 
-        runtime
-            .start_persisted_sandboxes_with_authentication(
-                |_| async { Ok(b"authentication".to_vec()) },
-                |_| async { Ok(()) },
-                |_| {},
-            )
-            .await
-            .unwrap();
+            runtime
+                .start_persisted_sandboxes_with_authentication(
+                    |_| async { Ok(b"authentication".to_vec()) },
+                    |_| async { Ok(()) },
+                    |_| {},
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(
-            driver.start_expected_runtime_identities(),
-            vec!["previous-runtime-identity".to_string()]
-        );
-        let restored = runtime
-            .store
-            .get_message::<Sandbox>(sandbox.object_id())
-            .await
-            .unwrap()
-            .expect("sandbox must remain persisted");
-        assert_eq!(
-            restored.metadata.unwrap().annotations[COMPUTE_RUNTIME_IDENTITY_ANNOTATION],
-            "new-runtime-identity"
-        );
+            assert_eq!(
+                driver.start_expected_runtime_identities(),
+                vec!["previous-runtime-identity".to_string()]
+            );
+            let restored = runtime
+                .store
+                .get_message::<Sandbox>(sandbox.object_id())
+                .await
+                .unwrap()
+                .expect("sandbox must remain persisted");
+            assert_eq!(
+                restored.metadata.unwrap().annotations[COMPUTE_RUNTIME_IDENTITY_ANNOTATION],
+                "new-runtime-identity"
+            );
+        }
     }
 
     #[tokio::test]
