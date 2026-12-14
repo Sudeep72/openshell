@@ -92,3 +92,38 @@ async fn host_registration_rejects_unselected_deleting_or_unexposed_pods() {
         assert_eq!(requests.load(Ordering::SeqCst), 2, "{case}");
     }
 }
+
+#[tokio::test]
+async fn sandboxd_host_resolver_checks_identity_without_workload_lookups() {
+    use openshell_core::proto::compute::v1::{
+        ResolveSupervisorAppEndpointRequest,
+        compute_driver_app_endpoints_server::ComputeDriverAppEndpoints,
+    };
+
+    let (driver, requests) = driver_with_pod(supervisor_pod());
+    let resolver = crate::app_endpoints::KubernetesAppEndpoints::new(
+        driver.client.clone(),
+        driver
+            .shared_supervisor
+            .as_ref()
+            .map(|shared| shared.config().clone()),
+        driver.config.sandbox_runtime.app_listener.common.clone(),
+    );
+    for (address, accepted) in [("10.0.0.7:5500", true), ("10.0.0.8:5500", false)] {
+        let response = resolver
+            .resolve_supervisor_app_endpoint(tonic::Request::new(
+                ResolveSupervisorAppEndpointRequest {
+                    member_id: "host".into(),
+                    runtime_address: address.into(),
+                },
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.endpoint.is_some(), accepted);
+        if let Some(endpoint) = response.endpoint {
+            assert_eq!((endpoint.host.as_str(), endpoint.port), ("10.0.0.7", 9443));
+        }
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+}
