@@ -36,7 +36,7 @@ RUN set -eu; \
     curl -sSfL -o "/tmp/fc/${tarball}" "${base}/${tarball}"; \
     curl -sSfL -o "/tmp/fc/${tarball}.sha256.txt" "${base}/${tarball}.sha256.txt"; \
     (cd /tmp/fc && sha256sum -c "${tarball}.sha256.txt"); \
-    tar -C /tmp/fc -xzf "/tmp/fc/${tarball}"; \
+    tar --no-same-owner -C /tmp/fc -xzf "/tmp/fc/${tarball}"; \
     install -m 0555 "/tmp/fc/release-${FIRECRACKER_VERSION}-${fc_arch}/firecracker-${FIRECRACKER_VERSION}-${fc_arch}" /usr/local/bin/firecracker; \
     install -m 0555 "/tmp/fc/release-${FIRECRACKER_VERSION}-${fc_arch}/jailer-${FIRECRACKER_VERSION}-${fc_arch}" /usr/local/bin/jailer; \
     rm -rf /tmp/fc
