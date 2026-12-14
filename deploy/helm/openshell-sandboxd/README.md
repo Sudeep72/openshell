@@ -68,6 +68,7 @@ and local `kind` deployment commands (`mise run sandboxd:dev:*`).
 | openshell.gatewayConfig."openshell.drivers.kubernetes".sandboxd.tls.server_name | string | `"openshell-sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".scheduler | string | `"sandboxd"` |  |
 | openshell.gatewayConfig."openshell.drivers.kubernetes".supervisor_topology | string | `"gateway"` |  |
+| openshell.networkPolicy.enabled | bool | `false` |  |
 | openshell.server.extraVolumeMounts[0].mountPath | string | `"/etc/openshell/sandboxd-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].name | string | `"sandboxd-control-client-tls"` |  |
 | openshell.server.extraVolumeMounts[0].readOnly | bool | `true` |  |
