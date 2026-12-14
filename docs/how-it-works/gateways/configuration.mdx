@@ -1821,6 +1821,43 @@ releasing a sandbox Pod. Your cluster CNI must enforce ingress and egress
 `NetworkPolicy` in every sandbox namespace; the Kubernetes API does not verify
 enforcement.
 
+#### Sandboxd node scheduler (`scheduler = "sandboxd"`)
+
+By default the Kubernetes driver schedules sandboxes as Kubernetes Pods
+(`scheduler = "kubernetes"`). Set `scheduler = "sandboxd"` to schedule
+sandboxes directly onto `openshell-sandboxd` DaemonSet daemons over mutually
+authenticated TLS, using the gateway's shared supervisor pool and gateway
+placement persistence.
+
+This mode requires `supervisor_topology = "gateway"`, a configured
+`shared_supervisor`, a fixed IPv4 `supervisor.service.clusterIP` matching
+`sandboxd.supervisor_endpoints`, and `[openshell.drivers.kubernetes.sandboxd]`. It does
+not support `warm_pool.enabled = true`.
+
+```toml
+[openshell.drivers.kubernetes]
+supervisor_topology = "gateway"
+scheduler = "sandboxd"
+
+[openshell.drivers.kubernetes.sandboxd]
+service_name = "openshell-sandboxd"
+port = 7700
+supervisor_endpoints = ["10.96.239.10:5500"]
+
+[openshell.drivers.kubernetes.sandboxd.tls]
+certificate = "/etc/openshell/sandboxd-client-tls/tls.crt"
+private_key = "/etc/openshell/sandboxd-client-tls/tls.key"
+ca = "/etc/openshell/sandboxd-client-tls/ca.crt"
+server_name = "openshell-sandboxd"
+```
+
+When `service_name` is set, the gateway watches Kubernetes `EndpointSlice`
+resources in `service_namespace` (defaulting to the driver `namespace`) for
+ready `openshell-sandboxd` Pods. You can also configure `dns` or `static_nodes`
+instead of `service_name`. Use the opt-in umbrella chart
+`deploy/helm/openshell-sandboxd` to deploy the DaemonSet, headless Service,
+`EndpointSlice` RBAC, and gateway configuration together.
+
 #### Experimental warm capacity
 
 Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every
@@ -1946,6 +1983,32 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this validation path does not require gateway access to
 the SPIRE OIDC discovery endpoint or its TLS CA.
 
+#### Scheduler and named runtimes
+
+Set `scheduler` to choose the deployment's sandbox scheduler (`"kubernetes"` is
+the default) and define named runtime profiles under
+`[openshell.drivers.kubernetes.runtimes.<name>]`. Callers select a profile with
+`SandboxTemplate.runtime`; requests that omit it use `default_runtime` (or the
+implicit default pod path when `default_runtime` is unset).
+
+```toml
+[openshell.drivers.kubernetes]
+scheduler = "kubernetes"
+default_runtime = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.gvisor]
+type = "pod"
+runtime_class_name = "gvisor"
+
+[openshell.drivers.kubernetes.runtimes.gpu]
+type = "pod"
+runtime_class_name = "nvidia"
+```
+
+Runtime names must be valid Kubernetes DNS labels, and `default_runtime` must
+match an entry in `runtimes`. When a `pod` runtime sets `runtime_class_name`,
+requests that also pass a conflicting `runtime_class_name` are rejected.
+
 ### Sandbox identity through the SPIFFE Broker API
 
 For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
@@ -1961,7 +2024,7 @@ workload_api_socket_path = "/spiffe-workload-api/spire-agent.sock"
 ```
 
 `node_local_port` connects directly to the SPIRE agent on the gateway Pod's
-node. Helm injects `OPENSHELL_NODE_IP` from the Downward API's `status.hostIP`;
+node. Helm injects `OPENSHELL_SANDBOXD_IP` from the Downward API's `status.hostIP`;
 the gateway formats the IPv4 or IPv6 endpoint at startup without Kubernetes API
 calls or additional RBAC. A missing or invalid node IP prevents startup. The
 agent must expose its mTLS Broker listener on that node address through host
@@ -1970,7 +2033,7 @@ The gateway does not fall back to a remote agent when its local agent is unavail
 
 Configure exactly one transport: `node_local_port`, or an explicit HTTPS
 `endpoint` for a fixed address or Service. Outside Helm, node-local deployments
-must supply `OPENSHELL_NODE_IP` themselves. Both modes retain the same mTLS,
+must supply `OPENSHELL_SANDBOXD_IP` themselves. Both modes retain the same mTLS,
 SPIFFE peer verification, broker allowlist, and Kubernetes authorization checks.
 
 Gateway session JWTs with a positive TTL are required.

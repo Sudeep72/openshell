@@ -57,11 +57,18 @@ Do not rely on this file for a full inventory. The detailed public and contribut
 | `crates/openshell-driver-kubernetes-secrets/` | Kubernetes Secrets credential driver | In-process `CredentialDriver` backend for OpenShell-managed K8s Secret storage |
 | `crates/openshell-driver-vault/` | Vault credential driver | In-process `CredentialDriver` backend for Vault-compatible KV storage |
 | `crates/openshell-driver-db-credstore/` | Database credential driver | In-process `CredentialDriver` backend for gateway database credential storage |
-| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods |
+| `crates/openshell-driver-kubernetes/` | Kubernetes compute driver | In-process `ComputeDriver` backend for K8s sandbox pods and optional `scheduler = "sandboxd"` node-daemon scheduling |
 | [`crates/openshell-driver-docker/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-docker) (`desktop` repository) | Docker compute driver | Gateway-launched `ComputeDriver` subprocess for local Docker sandbox containers |
 | [`crates/openshell-driver-podman/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-podman) (`desktop` repository) | Podman compute driver | Gateway-launched `ComputeDriver` subprocess for local Podman sandbox containers |
 | [`crates/openshell-driver-vm/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-driver-vm) (`desktop` repository) | VM compute driver | Standalone libkrun-backed `ComputeDriver` subprocess |
 | [`crates/openshell-container-runtime/`](https://github.com/ai-openshell/desktop/tree/main/crates/openshell-container-runtime) (`desktop` repository) | Container runtime helpers | Code used only by the desktop compute drivers (Docker, Podman, VM), starting with Podman socket discovery |
+| `crates/openshell-sandboxd-common/` | Node shared types | Runtime-neutral boot bundle framing, IDs, `/30` guest IPv4 pool, resource parsing, and `NetworkFenceEvidence` |
+| `crates/openshell-sandboxd-proto/` | Node control protocol | `openshell.sandboxd.v1` `NodeService` gRPC contract, mTLS transport via `openshell-crypto`, and live TLS reload |
+| `crates/openshell-sandboxd-backend-interface/` | Node backend interface | Pluggable `NodeBackend` trait, `WorkloadKind`/`WorkloadMedia`, `FenceEvidenceValidator` + `EvidenceRegistry`, and process adoption |
+| `crates/openshell-sandboxd-backend-firecracker/` | Firecracker node backend | Firecracker (`direct` + `jailer`) adapter, vsock graceful stop, `openshell.firecracker.fence.v1` validator, and guest kernel build assets |
+| `crates/openshell-sandboxd-vm-init/` | Node VM guest init | Static Linux guest PID 1 binary for VM-backed node runtimes |
+| `crates/openshell-sandboxd/` | Node host daemon | Linux host daemon (`openshell-sandboxd`) managing OCI image cache, TAP + nftables fence, durable state, and pluggable runtime backends |
+| `crates/openshell-sandboxd-scheduler/` | Node scheduler engine | Kubernetes-free mTLS `NodePool`, cache-aware/fair-share/tight-fit scheduler, and in-process `ComputeDriver` over `SharedSupervision` + `SandboxPlacementStore` |
 | [`crates/openshell-driver-mxc/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-driver-mxc) (`windows` branch) | Microsoft MXC compute driver | Native Windows ProcessContainer backend; see the Windows branch for the maintained implementation |
 | [`crates/openshell-mxc-boundary/`](https://github.com/ai-openshell/openshell/tree/windows/crates/openshell-mxc-boundary) (`windows` branch) | Windows sandbox boundary | Dedicated Windows workload boundary paired with the host supervisor |
 | `crates/openshell-prover/` | Policy prover | Policy verification and proof generation |

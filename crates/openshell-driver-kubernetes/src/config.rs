@@ -362,6 +362,153 @@ pub enum SupervisorTopology {
     Workspace,
 }
 
+/// Which scheduler places sandboxes for the Kubernetes compute driver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KubernetesScheduler {
+    /// Standard Kubernetes scheduling (Pods / CRDs).
+    #[default]
+    Kubernetes,
+    /// `OpenShell`'s in-process node scheduler (`openshell-sandboxd-scheduler`)
+    /// placing sandboxes directly onto `openshell-sandboxd` `DaemonSet` daemons.
+    Sandboxd,
+}
+
+/// Configuration for a `type = "pod"` runtime profile under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PodRuntimeConfig {
+    /// Optional Kubernetes `runtimeClassName` applied to sandbox pods using
+    /// this runtime. Empty string falls back to `default_runtime_class_name`.
+    pub runtime_class_name: String,
+}
+
+/// Configuration for a `openshell-sandboxd` runtime profile under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxdRuntimeConfig {}
+
+/// Named runtime profile configured under
+/// `[openshell.drivers.kubernetes.runtimes.<name>]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
+pub enum KubernetesRuntimeConfig {
+    /// Agent Sandbox CR / Pod runtime with optional Kubernetes `RuntimeClass`.
+    Pod(PodRuntimeConfig),
+    /// Firecracker microVM runtime hosted by `openshell-sandboxd`.
+    Firecracker(SandboxdRuntimeConfig),
+}
+
+/// Runtime selected for a single sandbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedRuntime<'a> {
+    /// No named runtime was requested or configured as `default_runtime`; use
+    /// the implicit default Pod path.
+    DefaultPod,
+    /// A named runtime from `[openshell.drivers.kubernetes.runtimes]`.
+    Named {
+        name: &'a str,
+        config: &'a KubernetesRuntimeConfig,
+    },
+}
+
+impl<'a> ResolvedRuntime<'a> {
+    #[must_use]
+    pub fn name(&self) -> Option<&'a str> {
+        match self {
+            Self::DefaultPod => None,
+            Self::Named { name, .. } => Some(name),
+        }
+    }
+}
+
+/// Configuration for `[openshell.drivers.kubernetes.sandboxd]` when
+/// `scheduler = "sandboxd"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesSandboxdConfig {
+    /// Headless Service selecting `openshell-sandboxd` `DaemonSet` Pods, discovered
+    /// via Kubernetes `EndpointSlice` watches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    /// Namespace of `service_name`. Defaults to the driver's `namespace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_namespace: Option<String>,
+    /// Optional DNS name resolved periodically when not using `EndpointSlice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<String>,
+    /// Static `openshell-sandboxd` addresses.
+    #[serde(default)]
+    pub static_nodes: Vec<openshell_sandboxd_scheduler::config::StaticNode>,
+    /// TCP port of the `openshell-sandboxd` gRPC server.
+    #[serde(default = "default_node_port")]
+    pub port: u16,
+    /// mTLS credentials for authenticating with `openshell-sandboxd` daemons.
+    pub tls: openshell_sandboxd_scheduler::config::NodeTlsConfig,
+    /// Logical authority of the shared supervisor's routed listener.
+    #[serde(default = "default_node_supervisor_authority")]
+    pub supervisor_authority: String,
+    /// IPv4 `ClusterIP:port` endpoints guests dial to reach the shared
+    /// supervisor. Every node fence allows exactly these endpoints.
+    pub supervisor_endpoints: Vec<std::net::SocketAddr>,
+    #[serde(default)]
+    pub rpc_timeouts: openshell_sandboxd_scheduler::config::RpcTimeouts,
+    #[serde(default)]
+    pub defaults: openshell_sandboxd_scheduler::config::SandboxDefaults,
+    #[serde(default)]
+    pub limits: openshell_sandboxd_scheduler::config::SandboxLimits,
+    #[serde(default)]
+    pub scheduling: openshell_sandboxd_scheduler::config::SchedulingConfig,
+    /// Log level for `openshell-sandbox` inside guests when the sandbox does
+    /// not override it.
+    #[serde(default = "default_node_sandbox_log_level")]
+    pub sandbox_log_level: String,
+}
+
+const fn default_node_port() -> u16 {
+    7700
+}
+
+fn default_node_supervisor_authority() -> String {
+    "openshell-shared-supervisor".to_string()
+}
+
+fn default_node_sandbox_log_level() -> String {
+    "info".to_string()
+}
+
+impl KubernetesSandboxdConfig {
+    /// Convert into the runtime-neutral [`openshell_sandboxd_scheduler::config::NodeSchedulerConfig`].
+    #[must_use]
+    pub fn to_scheduler_config(
+        &self,
+        default_image: String,
+        admission: openshell_core::resource_admission::DriverAdmissionConfig,
+    ) -> openshell_sandboxd_scheduler::config::NodeSchedulerConfig {
+        openshell_sandboxd_scheduler::config::NodeSchedulerConfig {
+            default_image,
+            supervisor: openshell_sandboxd_scheduler::config::SupervisorEndpointConfig {
+                authority: self.supervisor_authority.clone(),
+                endpoints: self.supervisor_endpoints.clone(),
+            },
+            nodes: openshell_sandboxd_scheduler::config::NodesConfig {
+                static_nodes: self.static_nodes.clone(),
+                dns: self.dns.clone(),
+                port: self.port,
+                tls: self.tls.clone(),
+                rpc_timeouts: self.rpc_timeouts.clone(),
+            },
+            defaults: self.defaults.clone(),
+            limits: self.limits.clone(),
+            scheduling: self.scheduling.clone(),
+            sandbox_log_level: self.sandbox_log_level.clone(),
+            admission,
+        }
+    }
+}
+
 /// The supervisor Helm deploys for the gateway or node topology.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -713,6 +860,19 @@ pub struct KubernetesComputeConfig {
     /// When empty and `sandbox_uid` is set, defaults to the resolved UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_gid: Option<u32>,
+    /// Sandbox scheduler backend (`kubernetes` default, or `sandboxd` for
+    /// `openshell-sandboxd` host daemons).
+    pub scheduler: KubernetesScheduler,
+    /// Sandboxd-scheduler settings required when `scheduler = "sandboxd"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandboxd: Option<KubernetesSandboxdConfig>,
+    /// Default runtime name from `runtimes` used when a sandbox request omits
+    /// `template.runtime`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runtime: Option<String>,
+    /// Named runtime profiles available in this deployment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub runtimes: BTreeMap<String, KubernetesRuntimeConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -805,6 +965,10 @@ impl Default for KubernetesComputeConfig {
             provider_spiffe_workload_api_socket_path: String::new(),
             sandbox_uid: None,
             sandbox_gid: None,
+            scheduler: KubernetesScheduler::Kubernetes,
+            sandboxd: None,
+            default_runtime: None,
+            runtimes: BTreeMap::new(),
         }
     }
 }
@@ -836,6 +1000,7 @@ impl KubernetesComputeConfig {
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
+        self.validate_sandboxd_scheduler()?;
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
@@ -844,7 +1009,78 @@ impl KubernetesComputeConfig {
         self.validate_upstream_proxy_config()?;
         self.validate_allowed_pod_annotations()?;
         self.validate_allowed_pod_labels()?;
+        self.validate_scheduler_and_runtimes()?;
         self.ipv6_egress_config().validate()
+    }
+
+    /// Validate `scheduler`, `default_runtime`, and `runtimes`.
+    pub fn validate_scheduler_and_runtimes(&self) -> Result<(), String> {
+        for (name, runtime) in &self.runtimes {
+            if !is_dns_label(name) {
+                return Err(format!(
+                    "kubernetes.runtimes key '{name}' must be a valid Kubernetes DNS label"
+                ));
+            }
+            match (self.scheduler, runtime) {
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Pod(_))
+                | (KubernetesScheduler::Sandboxd, KubernetesRuntimeConfig::Firecracker(_)) => {}
+                (KubernetesScheduler::Kubernetes, KubernetesRuntimeConfig::Firecracker(_)) => {
+                    return Err(format!(
+                        "kubernetes.runtimes.{name} (type = \"firecracker\") requires scheduler = \"sandboxd\""
+                    ));
+                }
+                (KubernetesScheduler::Sandboxd, KubernetesRuntimeConfig::Pod(_)) => {
+                    return Err(format!(
+                        "kubernetes.runtimes.{name} (type = \"pod\") requires scheduler = \"kubernetes\""
+                    ));
+                }
+            }
+        }
+        if let Some(default_name) = &self.default_runtime {
+            if default_name.trim().is_empty() {
+                return Err("kubernetes.default_runtime must not be empty".into());
+            }
+            if !self.runtimes.contains_key(default_name) {
+                return Err(format!(
+                    "kubernetes.default_runtime '{default_name}' is not defined in [openshell.drivers.kubernetes.runtimes]"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the runtime profile for a sandbox request.
+    pub fn resolve_runtime<'a>(
+        &'a self,
+        requested: Option<&str>,
+    ) -> Result<ResolvedRuntime<'a>, String> {
+        let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+        if let Some(name) = requested {
+            let Some((key, config)) = self.runtimes.get_key_value(name) else {
+                if self.runtimes.is_empty() {
+                    return Err(format!(
+                        "unknown runtime '{name}': no runtimes are configured under [openshell.drivers.kubernetes.runtimes]"
+                    ));
+                }
+                let available = self.runtimes.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "unknown runtime '{name}'; configured runtimes: {available}"
+                ));
+            };
+            return Ok(ResolvedRuntime::Named {
+                name: key.as_str(),
+                config,
+            });
+        }
+        if let Some(default_name) = &self.default_runtime
+            && let Some((key, config)) = self.runtimes.get_key_value(default_name)
+        {
+            return Ok(ResolvedRuntime::Named {
+                name: key.as_str(),
+                config,
+            });
+        }
+        Ok(ResolvedRuntime::DefaultPod)
     }
 
     fn validate_bootstrap_windows(&self) -> Result<(), String> {
@@ -912,6 +1148,60 @@ impl KubernetesComputeConfig {
                         "supervisor_topology={topology_name} does not support upstream proxy settings"
                     ));
                 }
+                Ok(())
+            }
+        }
+    }
+
+    /// Validate `scheduler = "sandboxd"` and `[openshell.drivers.kubernetes.sandboxd]`.
+    pub fn validate_sandboxd_scheduler(&self) -> Result<(), String> {
+        match self.scheduler {
+            KubernetesScheduler::Kubernetes => {
+                if self.sandboxd.is_some() {
+                    return Err(
+                        "kubernetes.sandboxd configuration requires scheduler = \"sandboxd\""
+                            .into(),
+                    );
+                }
+                Ok(())
+            }
+            KubernetesScheduler::Sandboxd => {
+                if self.supervisor_topology != Some(SupervisorTopology::Gateway)
+                    || self.shared_supervisor.is_none()
+                {
+                    return Err(
+                        "scheduler = \"sandboxd\" requires supervisor_topology = \"gateway\" and shared_supervisor"
+                            .into(),
+                    );
+                }
+                if self.warm_pool.enabled {
+                    return Err(
+                        "scheduler = \"sandboxd\" does not support Kubernetes warm_pool".into(),
+                    );
+                }
+                let node = self.sandboxd.as_ref().ok_or_else(|| {
+                    "scheduler = \"sandboxd\" requires [openshell.drivers.kubernetes.sandboxd]"
+                        .to_string()
+                })?;
+                if let Some(ref service_name) = node.service_name
+                    && !is_dns_label(service_name)
+                {
+                    return Err("node.service_name must be a valid Kubernetes DNS label".into());
+                }
+                if let Some(ref ns) = node.service_namespace
+                    && !is_dns_label(ns)
+                {
+                    return Err(
+                        "node.service_namespace must be a valid Kubernetes DNS label".into(),
+                    );
+                }
+                let external_discovery = node.service_name.is_some();
+                let admission = openshell_core::resource_admission::DriverAdmissionConfig {
+                    allow_driver_config: self.allow_driver_config,
+                    resource_admission: self.resource_admission.clone(),
+                };
+                node.to_scheduler_config(self.default_image.clone(), admission)
+                    .validate(external_discovery)?;
                 Ok(())
             }
         }
@@ -2911,5 +3201,118 @@ mod tests {
         assert!(al.insert("ns2".to_string()));
         assert!(al.read().contains("ns2"));
         assert!(al.remove("ns1"));
+    }
+
+    #[test]
+    fn scheduler_and_runtimes_validation_and_resolution() {
+        let mut cfg = KubernetesComputeConfig::default();
+        assert_eq!(cfg.scheduler, KubernetesScheduler::Kubernetes);
+        assert_eq!(
+            cfg.resolve_runtime(None).unwrap(),
+            ResolvedRuntime::DefaultPod
+        );
+        assert!(cfg.resolve_runtime(Some("gvisor")).is_err());
+
+        // default_runtime must exist in runtimes.
+        cfg.default_runtime = Some("gvisor".into());
+        assert!(cfg.validate_configuration().is_err());
+
+        // Valid pod runtimes pass and resolve by name or default.
+        cfg.runtimes.insert(
+            "gvisor".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig {
+                runtime_class_name: "gvisor".into(),
+            }),
+        );
+        cfg.runtimes.insert(
+            "gpu".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig {
+                runtime_class_name: "nvidia".into(),
+            }),
+        );
+        assert!(cfg.validate_configuration().is_ok());
+
+        let resolved_default = cfg.resolve_runtime(None).unwrap();
+        assert_eq!(resolved_default.name(), Some("gvisor"));
+        let resolved_gpu = cfg.resolve_runtime(Some("gpu")).unwrap();
+        assert_eq!(resolved_gpu.name(), Some("gpu"));
+        assert!(cfg.resolve_runtime(Some("missing")).is_err());
+
+        // Invalid runtime key name is rejected.
+        cfg.runtimes.insert(
+            "Bad_Name".into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig::default()),
+        );
+        assert!(cfg.validate_configuration().is_err());
+    }
+
+    #[test]
+    fn serde_round_trip_scheduler_and_runtimes() {
+        let raw = serde_json::json!({
+            "scheduler": "kubernetes",
+            "default_runtime": "gvisor",
+            "runtimes": {
+                "gvisor": { "type": "pod", "runtime_class_name": "gvisor" },
+                "default": { "type": "pod" }
+            }
+        });
+        let cfg: KubernetesComputeConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(cfg.scheduler, KubernetesScheduler::Kubernetes);
+        assert_eq!(cfg.default_runtime.as_deref(), Some("gvisor"));
+        assert_eq!(cfg.runtimes.len(), 2);
+        assert!(cfg.validate_configuration().is_ok());
+    }
+
+    fn sample_node_config() -> KubernetesSandboxdConfig {
+        KubernetesSandboxdConfig {
+            service_name: Some("openshell-sandboxd".into()),
+            service_namespace: Some("openshell".into()),
+            dns: None,
+            static_nodes: Vec::new(),
+            port: 7700,
+            tls: openshell_sandboxd_scheduler::config::NodeTlsConfig {
+                certificate: "/etc/openshell/sandboxd-tls/tls.crt".into(),
+                private_key: "/etc/openshell/sandboxd-tls/tls.key".into(),
+                ca: "/etc/openshell/sandboxd-tls/ca.crt".into(),
+                server_name: "openshell-sandboxd".into(),
+            },
+            supervisor_authority: "openshell-shared-supervisor".into(),
+            supervisor_endpoints: vec!["10.96.0.10:7443".parse().unwrap()],
+            rpc_timeouts: openshell_sandboxd_scheduler::config::RpcTimeouts::default(),
+            defaults: openshell_sandboxd_scheduler::config::SandboxDefaults::default(),
+            limits: openshell_sandboxd_scheduler::config::SandboxLimits::default(),
+            scheduling: openshell_sandboxd_scheduler::config::SchedulingConfig::default(),
+            sandbox_log_level: "info".into(),
+        }
+    }
+
+    #[test]
+    fn sandboxd_scheduler_validation_enforces_prerequisites() {
+        // sandboxd config without scheduler=sandboxd is rejected.
+        let mut cfg = KubernetesComputeConfig {
+            sandboxd: Some(sample_node_config()),
+            ..KubernetesComputeConfig::default()
+        };
+        assert!(cfg.validate_configuration().is_err());
+
+        // scheduler=sandboxd without gateway shared supervisor is rejected.
+        cfg.scheduler = KubernetesScheduler::Sandboxd;
+        assert!(cfg.validate_configuration().is_err());
+
+        // With gateway shared supervisor, it passes.
+        cfg.supervisor_topology = Some(SupervisorTopology::Gateway);
+        cfg.shared_supervisor = Some(SharedSupervisorConfig {
+            service_name: "openshell-supervisor".into(),
+            service_namespace: "openshell".into(),
+            runtime_port: 7443,
+            token_secret_name: "openshell-supervisor-token".into(),
+            service_account_name: None,
+            require_identity_token: false,
+        });
+        assert!(cfg.validate_configuration().is_ok());
+
+        // warm_pool with scheduler=sandboxd is rejected.
+        cfg.warm_pool.enabled = true;
+        assert!(cfg.validate_configuration().is_err());
     }
 }
