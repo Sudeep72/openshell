@@ -3160,7 +3160,16 @@ impl ComputeRuntime {
                         .await);
                 }
                 let sandbox_guard = self.lock_sandbox_for_lifecycle(&lifecycle_guard).await;
-                let latest = if !runtime_identity.is_empty() {
+                let latest = if runtime_identity.is_empty() {
+                    let latest = self
+                        .store
+                        .get_message::<Sandbox>(&sandbox_id)
+                        .await
+                        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
+                        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+                    provisioning_operation::ensure_current_result(&latest, &starting)?;
+                    latest
+                } else {
                     let driver_name = self.configured_driver_name().to_string();
                     let persisted = self
                         .persist_runtime_binding(
@@ -3192,15 +3201,6 @@ impl ComputeRuntime {
                                 .await);
                         }
                     }
-                } else {
-                    let latest = self
-                        .store
-                        .get_message::<Sandbox>(&sandbox_id)
-                        .await
-                        .map_err(|e| Status::internal(format!("fetch sandbox failed: {e}")))?
-                        .ok_or_else(|| Status::not_found("sandbox not found"))?;
-                    provisioning_operation::ensure_current_result(&latest, &starting)?;
-                    latest
                 };
                 let latest = self.clear_resume_intent(latest).await;
                 self.sandbox_index.update_from_sandbox(&latest);
