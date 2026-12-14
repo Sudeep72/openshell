@@ -29,13 +29,7 @@ pub async fn build_sandboxd_scheduler_service(
     shutdown_rx: watch::Receiver<bool>,
     supervision: SharedSupervision,
     placement_store: Arc<dyn SandboxPlacementStore>,
-) -> Result<
-    (
-        Arc<NodeSchedulerService>,
-        Arc<crate::app_endpoints::KubernetesAppEndpoints>,
-    ),
-    KubernetesDriverError,
-> {
+) -> Result<Arc<NodeSchedulerService>, KubernetesDriverError> {
     config
         .validate_configuration()
         .map_err(KubernetesDriverError::Precondition)?;
@@ -76,11 +70,6 @@ pub async fn build_sandboxd_scheduler_service(
         kube::Client::try_from(watch_config).map_err(KubernetesDriverError::from_kube)?;
 
     // Keep the shared supervisor Pod's token Secret current with gateway rotations.
-    let app_endpoints = Arc::new(crate::app_endpoints::KubernetesAppEndpoints::new(
-        client.clone(),
-        Some(shared_cfg.clone()),
-        config.sandbox_runtime.app_listener.common.clone(),
-    ));
     let shared = SharedSupervisor::new(shared_cfg, supervision.clone());
     let node_topology = config.supervisor_topology == Some(SupervisorTopology::Node);
     if let Some(service_account) = shared.config().service_account_name.clone() {
@@ -160,5 +149,5 @@ pub async fn build_sandboxd_scheduler_service(
     );
     driver.spawn_background(shutdown_rx);
 
-    Ok((Arc::new(NodeSchedulerService(driver)), app_endpoints))
+    Ok(Arc::new(NodeSchedulerService(driver)))
 }

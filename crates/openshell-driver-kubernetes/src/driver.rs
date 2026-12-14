@@ -2438,25 +2438,6 @@ impl KubernetesComputeDriver {
         Ok(())
     }
 
-    pub async fn supervisor_app_endpoint(
-        &self,
-        member_id: &str,
-        runtime_address: &str,
-    ) -> Result<
-        Option<openshell_core::proto::compute::v1::SupervisorAppEndpoint>,
-        KubernetesDriverError,
-    > {
-        crate::app_endpoints::KubernetesAppEndpoints::new(
-            self.client.clone(),
-            self.shared_supervisor
-                .as_ref()
-                .map(|shared| shared.config().clone()),
-            self.config.sandbox_runtime.app_listener.common.clone(),
-        )
-        .resolve(member_id, runtime_address)
-        .await
-    }
-
     pub async fn get_sandbox(&self, sandbox_id: &str) -> Result<Option<Sandbox>, String> {
         info!(
             sandbox_id = %sandbox_id,
@@ -17077,7 +17058,3 @@ mod tests {
 
     include!("lifecycle_tests.rs");
 }
-
-#[cfg(test)]
-#[path = "app_endpoint_lookup_tests.rs"]
-mod app_endpoint_lookup_tests;

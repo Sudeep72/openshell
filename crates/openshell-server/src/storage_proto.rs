@@ -768,7 +768,7 @@ mod tests {
         }
         assert_eq!(
             compiled_method_count,
-            125 + PROVIDER_READINESS_RPC_SIGNATURES.len()
+            124 + PROVIDER_READINESS_RPC_SIGNATURES.len()
                 + PEER_OWNER_RPC_SIGNATURES.len()
                 + PEER_NOTIFICATION_RPC_SIGNATURES.len()
                 + isolation_methods.len()

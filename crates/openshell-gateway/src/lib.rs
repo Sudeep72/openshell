@@ -282,7 +282,7 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                         .to_string(),
                 ));
             }
-            let (service, app_endpoints) =
+            let service =
                 openshell_driver_kubernetes::sandboxd_scheduler::build_sandboxd_scheduler_service(
                     config,
                     context.shutdown_receiver(),
@@ -291,7 +291,6 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                 )
                 .await
                 .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
-            context.register_app_endpoints(app_endpoints)?;
             return Ok((
                 openshell_server::ComputeDriverInstance::InProcess(service),
                 None,
@@ -331,7 +330,6 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
         let driver = std::sync::Arc::new(
             openshell_driver_kubernetes::ComputeDriverService::new_in_process(driver),
         );
-        context.register_app_endpoints(driver.clone())?;
         Ok((
             openshell_server::ComputeDriverInstance::InProcess(driver.clone()),
             Some(driver),
