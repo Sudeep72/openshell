@@ -54,6 +54,7 @@ impl KubernetesComputeDriver {
         let canonical = serde_json::json!({
             "version": 1,
             "workload": workload,
+            "runtime": self.warm_runtime_profile(Some(&pool.spec))?,
             "supervisor": supervisor,
             "namespace": namespace,
             "pull_sources": pull_sources,

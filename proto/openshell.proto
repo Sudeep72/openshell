@@ -1283,7 +1283,8 @@ message GpuResourceRequirements {
 message SandboxTemplate {
   // Fully-qualified OCI image reference used to boot the sandbox.
   string image = 1;
-  // Optional runtime class name requested from the compute platform.
+  // Optional Kubernetes RuntimeClass override. Prefer `runtime`. When the
+  // selected runtime profile sets a RuntimeClass, this must match it.
   string runtime_class_name = 2;
   // Optional agent socket path exposed to the workload.
   string agent_socket = 3;
@@ -1309,8 +1310,9 @@ message SandboxTemplate {
   // The selected driver owns nested schema validation.
   google.protobuf.Struct driver_config = 11;
   // Optional named runtime profile configured on the gateway compute driver
-  // (for example "gvisor", "kubevirt", or "firecracker"). When unset, the
-  // driver's configured default_runtime applies.
+  // (for example "gvisor", "kubevirt", or "firecracker"). This is the portable
+  // runtime selector. When unset, the driver's configured default_runtime
+  // applies. Drivers without runtime profiles reject a non-empty value.
   string runtime = 12;
 }
 

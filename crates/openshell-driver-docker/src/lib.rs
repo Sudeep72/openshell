@@ -1210,6 +1210,11 @@ impl DockerComputeDriver {
                 "docker compute driver does not support template.platform_config",
             ));
         }
+        if !template.runtime.trim().is_empty() {
+            return Err(Status::failed_precondition(
+                "docker compute driver does not support template.runtime",
+            ));
+        }
 
         Ok(())
     }

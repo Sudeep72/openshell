@@ -5585,6 +5585,11 @@ fn validate_vm_sandbox_template(template: &SandboxTemplate) -> Result<(), Status
             "vm sandboxes do not support template.platform_config",
         ));
     }
+    if !template.runtime.trim().is_empty() {
+        return Err(Status::failed_precondition(
+            "vm sandboxes do not support template.runtime",
+        ));
+    }
     Ok(())
 }
 
@@ -9937,6 +9942,24 @@ mod tests {
             validate_vm_sandbox(&sandbox, false).expect_err("platform config should be rejected");
         assert_eq!(err.code(), Code::FailedPrecondition);
         assert!(err.message().contains("platform_config"));
+    }
+
+    #[test]
+    fn validate_vm_sandbox_rejects_runtime() {
+        let sandbox = Sandbox {
+            id: "sandbox-123".to_string(),
+            spec: Some(SandboxSpec {
+                template: Some(SandboxTemplate {
+                    runtime: "gvisor".to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = validate_vm_sandbox(&sandbox, false).expect_err("runtime should be rejected");
+        assert_eq!(err.code(), Code::FailedPrecondition);
+        assert!(err.message().contains("template.runtime"));
     }
 
     #[test]

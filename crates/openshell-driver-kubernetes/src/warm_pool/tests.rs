@@ -2279,6 +2279,35 @@ async fn warm_claim_rejects_retirement_race_and_incompatible_shape() {
     assert!(state.lock().unwrap().activated.is_empty());
 }
 
+#[tokio::test]
+async fn warm_claim_requires_matching_runtime_profile() {
+    let state = Arc::new(Mutex::new(State::default()));
+    let mut driver = fixture(state.clone());
+    // Profiles without their own RuntimeClass render identical pod shapes.
+    let pod = crate::KubernetesRuntimeConfig::Pod(crate::PodRuntimeConfig::default());
+    driver.config.runtimes =
+        BTreeMap::from([("gvisor".into(), pod.clone()), ("isolated".into(), pod)]);
+    let mut request = request();
+    request.spec.template.get_or_insert_default().runtime = "gvisor".into();
+    let prepared = driver.prepare_warm_runtime(&request).await.unwrap();
+    let (_, _, record) = claim_object(&driver, &prepared.resource).await;
+    assert_eq!(record.runtime, "gvisor");
+
+    let mut sandbox = claiming_sandbox(&request, "logical-one");
+    assert!(driver.warm_shape_matches(&sandbox, &record).unwrap());
+    for runtime in ["isolated", ""] {
+        sandbox
+            .spec
+            .as_mut()
+            .unwrap()
+            .template
+            .as_mut()
+            .unwrap()
+            .runtime = runtime.into();
+        assert!(!driver.warm_shape_matches(&sandbox, &record).unwrap());
+    }
+}
+
 fn permit_next_attempt(state: &Arc<Mutex<State>>) {
     for entry in &mut state
         .lock()

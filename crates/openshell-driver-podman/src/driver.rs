@@ -779,6 +779,16 @@ impl PodmanComputeDriver {
             sandbox,
         )
         .map_err(|error| ComputeDriverError::Precondition(error.message().into()))?;
+        if sandbox
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.template.as_ref())
+            .is_some_and(|template| !template.runtime.trim().is_empty())
+        {
+            return Err(ComputeDriverError::Precondition(
+                "podman compute driver does not support template.runtime".into(),
+            ));
+        }
         let gpu_requirements = sandbox
             .spec
             .as_ref()

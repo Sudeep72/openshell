@@ -380,6 +380,7 @@ message DriverSandboxTemplate {
   optional bool user_namespaces = 13;
   // Optional named runtime profile requested by the caller. When unset, the
   // driver's configured default_runtime (or implicit default) applies.
+  // Drivers without runtime profiles must reject a non-empty value.
   string runtime = 14;
 }
 

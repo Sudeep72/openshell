@@ -122,6 +122,9 @@ struct Record {
     /// default omitted fields, but may not change fields we explicitly supplied.
     shape: serde_json::Value,
     child_env: BTreeMap<String, String>,
+    /// Absent on records written before runtime profiles; those never match.
+    #[serde(default)]
+    runtime: String,
 }
 
 impl Record {
@@ -167,6 +170,8 @@ impl KubernetesComputeDriver {
         uid: u32,
         gid: u32,
     ) -> Result<(serde_json::Value, BTreeMap<String, String>), KubernetesDriverError> {
+        let (_, default_runtime_class_name) = resolve_pod_runtime_selection(&self.config, spec)
+            .map_err(KubernetesDriverError::InvalidArgument)?;
         let mut data = sandbox_to_k8s_spec(
             spec,
             &SandboxPodParams {
@@ -180,7 +185,7 @@ impl KubernetesComputeDriver {
                 enable_user_namespaces: self.config.enable_user_namespaces,
                 workspace_default_storage_size: &self.config.workspace_default_storage_size,
                 workspace_storage_class: &self.config.workspace_storage_class,
-                default_runtime_class_name: &self.config.default_runtime_class_name,
+                default_runtime_class_name,
                 sandbox_uid: uid,
                 sandbox_gid: gid,
                 boundary_port: self.config.sandbox_runtime.boundary_port,
@@ -199,6 +204,17 @@ impl KubernetesComputeDriver {
         }
         child_env.retain(|key, _| !key.starts_with("OPENSHELL_"));
         Ok((data, child_env))
+    }
+
+    /// Runtime profile a spare serves. Profiles that share a `RuntimeClass`
+    /// render the same shape, so claims must also match on this name.
+    fn warm_runtime_profile(
+        &self,
+        spec: Option<&SandboxSpec>,
+    ) -> Result<String, KubernetesDriverError> {
+        resolve_pod_runtime_selection(&self.config, spec)
+            .map(|(name, _)| name.to_string())
+            .map_err(KubernetesDriverError::InvalidArgument)
     }
 
     /// Create an OpenShell-owned spare using the Agent Sandbox core API. The
@@ -254,6 +270,7 @@ impl KubernetesComputeDriver {
             gid,
             shape: data.clone(),
             child_env,
+            runtime: self.warm_runtime_profile(Some(&request.spec))?,
         };
         // The recorded shape, which claims match, follows the pool template only.
         if let Some(affinity) = self.node_supervisor_affinity().await? {

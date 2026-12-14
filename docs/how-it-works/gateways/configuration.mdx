@@ -1921,14 +1921,30 @@ default_runtime = "gvisor"
 type = "pod"
 runtime_class_name = "gvisor"
 
-[openshell.drivers.kubernetes.runtimes.gpu]
+[openshell.drivers.kubernetes.runtimes.kata]
 type = "pod"
-runtime_class_name = "nvidia"
+runtime_class_name = "kata-containers"
 ```
 
-Runtime names must be valid Kubernetes DNS labels, and `default_runtime` must
-match an entry in `runtimes`. When a `pod` runtime sets `runtime_class_name`,
-requests that also pass a conflicting `runtime_class_name` are rejected.
+Runtime names must be valid Kubernetes DNS labels, `default` is reserved for the
+implicit default pod path, and `default_runtime` must match an entry in
+`runtimes`. Prefer `SandboxTemplate.runtime` over `runtime_class_name`. When a
+`pod` runtime sets `runtime_class_name`, requests that pass a different
+`runtime_class_name` (in the template or in `driver_config.pod`) are rejected.
+Warm pools serve the runtime their template selects. Other compute drivers
+reject a non-empty `runtime`.
+
+In Helm, set these keys through `gatewayConfig`:
+
+```yaml
+gatewayConfig:
+  openshell.drivers.kubernetes:
+    default_runtime: gvisor
+    runtimes:
+      gvisor:
+        type: pod
+        runtime_class_name: gvisor
+```
 
 ### Sandbox identity through the SPIFFE Broker API
 

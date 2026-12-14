@@ -267,12 +267,16 @@ pub enum ResolvedRuntime<'a> {
     },
 }
 
+/// Runtime name recorded for sandboxes on the implicit default Pod path.
+/// Reserved: `runtimes` may not define a profile with this name.
+pub const DEFAULT_RUNTIME_NAME: &str = "default";
+
 impl<'a> ResolvedRuntime<'a> {
     #[must_use]
-    pub fn name(&self) -> Option<&'a str> {
+    pub fn name(&self) -> &'a str {
         match self {
-            Self::DefaultPod => None,
-            Self::Named { name, .. } => Some(name),
+            Self::DefaultPod => DEFAULT_RUNTIME_NAME,
+            Self::Named { name, .. } => name,
         }
     }
 }
@@ -760,6 +764,11 @@ impl KubernetesComputeConfig {
             if !is_dns_label(name) {
                 return Err(format!(
                     "kubernetes.runtimes key '{name}' must be a valid Kubernetes DNS label"
+                ));
+            }
+            if name == DEFAULT_RUNTIME_NAME {
+                return Err(format!(
+                    "kubernetes.runtimes key '{DEFAULT_RUNTIME_NAME}' is reserved for the implicit default runtime"
                 ));
             }
             match (self.scheduler, runtime) {
@@ -2690,18 +2699,32 @@ mod tests {
             }),
         );
         cfg.runtimes.insert(
-            "gpu".into(),
+            "kata".into(),
             KubernetesRuntimeConfig::Pod(PodRuntimeConfig {
-                runtime_class_name: "nvidia".into(),
+                runtime_class_name: "kata-containers".into(),
             }),
         );
         assert!(cfg.validate_configuration().is_ok());
 
         let resolved_default = cfg.resolve_runtime(None).unwrap();
-        assert_eq!(resolved_default.name(), Some("gvisor"));
-        let resolved_gpu = cfg.resolve_runtime(Some("gpu")).unwrap();
-        assert_eq!(resolved_gpu.name(), Some("gpu"));
+        assert_eq!(resolved_default.name(), "gvisor");
+        let resolved_kata = cfg.resolve_runtime(Some("kata")).unwrap();
+        assert_eq!(resolved_kata.name(), "kata");
         assert!(cfg.resolve_runtime(Some("missing")).is_err());
+        assert_eq!(ResolvedRuntime::DefaultPod.name(), DEFAULT_RUNTIME_NAME);
+
+        // The implicit default runtime name is reserved.
+        let mut reserved = cfg.clone();
+        reserved.runtimes.insert(
+            DEFAULT_RUNTIME_NAME.into(),
+            KubernetesRuntimeConfig::Pod(PodRuntimeConfig::default()),
+        );
+        assert!(
+            reserved
+                .validate_configuration()
+                .unwrap_err()
+                .contains("reserved")
+        );
 
         // Invalid runtime key name is rejected.
         cfg.runtimes.insert(
@@ -2718,7 +2741,7 @@ mod tests {
             "default_runtime": "gvisor",
             "runtimes": {
                 "gvisor": { "type": "pod", "runtime_class_name": "gvisor" },
-                "default": { "type": "pod" }
+                "plain": { "type": "pod" }
             }
         });
         let cfg: KubernetesComputeConfig = serde_json::from_value(raw).unwrap();

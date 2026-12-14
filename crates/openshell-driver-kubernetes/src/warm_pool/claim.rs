@@ -660,7 +660,9 @@ impl KubernetesComputeDriver {
             record.uid,
             record.gid,
         )?;
-        Ok(data == record.shape && env == record.child_env)
+        Ok(data == record.shape
+            && env == record.child_env
+            && self.warm_runtime_profile(sandbox.spec.as_ref())? == record.runtime)
     }
 
     pub(super) async fn claim_warm_object(
@@ -790,6 +792,10 @@ impl KubernetesComputeDriver {
         annotations.insert(
             ANNOTATION_SANDBOX_RUNTIME_LOG_LEVEL.into(),
             openshell_core::driver_utils::sandbox_log_level(sandbox, "info"),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_PROFILE.into(),
+            record.runtime.clone(),
         );
         let intent_name = record.route();
         let (fence, control) = self
