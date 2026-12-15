@@ -2919,6 +2919,25 @@ mod tests {
     }
 
     #[test]
+    fn sandboxd_scale_down_observation_accepts_gateway_toml() {
+        let base = toml::to_string(&sample_node_config()).unwrap();
+        let raw = format!(
+            "{base}\n[scheduling.scale_down_observation]\nidle_grace_seconds = 300\nmin_workers = 1\n"
+        );
+        let config: KubernetesSandboxdConfig = toml::from_str(&raw).unwrap();
+        let scheduler = config.to_scheduler_config("demo".to_owned(), Default::default());
+        let observation = scheduler.scheduling.scale_down_observation.unwrap();
+        assert_eq!(observation.idle_grace_seconds, 300);
+        assert_eq!(observation.min_workers, 1);
+        assert!(scheduler.validate(true).is_ok());
+
+        let invalid: KubernetesSandboxdConfig =
+            toml::from_str(&raw.replace("min_workers = 1", "min_workers = 0")).unwrap();
+        let scheduler = invalid.to_scheduler_config("demo".to_owned(), Default::default());
+        assert!(scheduler.validate(true).is_err());
+    }
+
+    #[test]
     fn sandboxd_scheduler_validation_enforces_prerequisites() {
         // sandboxd config without scheduler=sandboxd is rejected.
         let mut cfg = KubernetesComputeConfig {

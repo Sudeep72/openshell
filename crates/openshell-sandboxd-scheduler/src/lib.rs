@@ -10,6 +10,7 @@
 //! registers each generation directly with the gateway's in-process
 //! [`SharedSupervision`].
 
+pub mod autoscaling;
 pub mod boundary;
 pub mod config;
 pub mod driver;

@@ -26,6 +26,16 @@ pub struct Demand {
     pub disk_mib: u64,
 }
 
+impl Demand {
+    fn host_memory_mib(self) -> i64 {
+        i64::try_from(self.memory_mib.saturating_add(ESTIMATED_OVERHEAD_MIB)).unwrap_or(i64::MAX)
+    }
+
+    fn writable_disk_mib(self) -> i64 {
+        i64::try_from(self.disk_mib).unwrap_or(i64::MAX)
+    }
+}
+
 /// Scheduler view of one node's current capacity and cache state.
 #[derive(Clone, Debug, Default)]
 pub struct NodeView {
@@ -59,10 +69,17 @@ impl NodeView {
             && self.instance_count < self.max_instances
             && self.free_vcpus >= i64::from(demand.vcpus)
             && self.free_cpu_millis >= i64::from(demand.cpu_millis)
-            && self.free_memory_mib
-                >= i64::try_from(demand.memory_mib.saturating_add(ESTIMATED_OVERHEAD_MIB))
-                    .unwrap_or(i64::MAX)
-            && self.free_disk_mib >= i64::try_from(demand.disk_mib).unwrap_or(i64::MAX)
+            && self.free_memory_mib >= demand.host_memory_mib()
+            && self.free_disk_mib >= demand.writable_disk_mib()
+    }
+
+    pub(crate) fn simulate_reservation(&mut self, demand: Demand) {
+        debug_assert!(self.fits(demand));
+        self.instance_count += 1;
+        self.free_vcpus -= i64::from(demand.vcpus);
+        self.free_cpu_millis -= i64::from(demand.cpu_millis);
+        self.free_memory_mib -= demand.host_memory_mib();
+        self.free_disk_mib -= demand.writable_disk_mib();
     }
 
     #[must_use]

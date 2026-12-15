@@ -5761,6 +5761,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "futures",
+ "metrics",
  "openshell-core",
  "openshell-crypto",
  "openshell-isolation-interface",

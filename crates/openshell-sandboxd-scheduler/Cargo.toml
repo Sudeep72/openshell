@@ -16,6 +16,7 @@ firecracker = ["dep:openshell-sandboxd-backend-firecracker"]
 [dependencies]
 anyhow = { workspace = true }
 futures = { workspace = true }
+metrics = { workspace = true }
 openshell-core = { path = "../openshell-core" }
 openshell-crypto = { workspace = true }
 openshell-isolation-interface = { path = "../openshell-isolation-interface" }

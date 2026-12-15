@@ -1816,6 +1816,35 @@ instead of `service_name`. Use the opt-in umbrella chart
 `deploy/helm/openshell-sandboxd` to deploy the DaemonSet, headless Service,
 `EndpointSlice` RBAC, and gateway configuration together.
 
+To try scale-up recommendations with a homogeneous sandboxd worker pool, set
+`observe_scale_up_max_workers = 2` under
+`[openshell.drivers.kubernetes.sandboxd.scheduling]`. When an unpinned launch
+cannot fit on the current pool but would fit on a new worker, the gateway logs
+`sandboxd_scale_up_recommended` with the current and proposed worker counts.
+It also increments `openshell_sandboxd_scale_up_recommendations_total` with
+`current_workers` and `target_workers` labels. A separate controller can act on
+the recommendation. The gateway does not resize the pool or change launch
+behavior.
+
+To log scale-down recommendations, add the following sandboxd scheduling configuration:
+
+```toml
+[openshell.drivers.kubernetes.sandboxd.scheduling.scale_down_observation]
+idle_grace_seconds = 300
+min_workers = 1
+```
+
+The table enables observation, which is off by default. These values require a
+worker to stay empty for five minutes before the gateway recommends it. The
+recommendations always leave at least one ready worker in the observed pool.
+Workers with retained disks, reservations, instances, or sandbox placements are
+ineligible. The gateway pauses recommendations while a launch is in progress or
+placement data is unavailable.
+
+Look for `sandboxd_scale_down_recommended` and `sandboxd_scale_down_withdrawn` in
+the gateway logs. Each event names the node and gives a reason. Observation does
+not drain nodes or resize pools.
+
 #### Experimental warm capacity
 
 Warm pooling is disabled by default. Set `warm_pool.enabled = true` on every

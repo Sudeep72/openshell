@@ -189,6 +189,13 @@ impl NodePool {
             .collect()
     }
 
+    pub(crate) fn complete_snapshot(&self) -> Option<Vec<proto::NodeStatus>> {
+        self.handles()
+            .iter()
+            .map(|handle| handle.status())
+            .collect()
+    }
+
     /// Statuses including stale ones, keyed by node name with freshness flag.
     #[must_use]
     pub fn last_statuses(&self) -> HashMap<String, (proto::NodeStatus, bool)> {
@@ -384,6 +391,16 @@ impl NodePool {
     }
 }
 
+pub(crate) fn has_supported_backend(
+    status: &proto::NodeStatus,
+    evidence: &EvidenceRegistry,
+) -> bool {
+    status
+        .backend
+        .as_ref()
+        .is_some_and(|backend| evidence.supports(&backend.name, &backend.fence_evidence_schema))
+}
+
 #[must_use]
 pub fn view_of(status: &proto::NodeStatus, evidence: &EvidenceRegistry) -> NodeView {
     let allocatable = status.allocatable.unwrap_or_default();
@@ -394,15 +411,11 @@ pub fn view_of(status: &proto::NodeStatus, evidence: &EvidenceRegistry) -> NodeV
             .entry(reservation.workspace.clone())
             .or_default() += 1;
     }
-    let backend_supported = status
-        .backend
-        .as_ref()
-        .is_some_and(|backend| evidence.supports(&backend.name, &backend.fence_evidence_schema));
     NodeView {
         name: status.node_name.clone(),
         connected: true,
         draining: status.draining,
-        backend_supported,
+        backend_supported: has_supported_backend(status, evidence),
         max_instances: status.max_instances,
         instance_count: status.instance_count,
         free_vcpus: i64::from(allocatable.vcpus) - i64::from(committed.vcpus),

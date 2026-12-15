@@ -158,6 +158,12 @@ pub struct SchedulingConfig {
     pub max_launches_per_workspace: usize,
     /// Maximum launches in flight across all workspaces.
     pub max_launches_in_flight: usize,
+    /// Maximum pool size when logging scale-up recommendations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observe_scale_up_max_workers: Option<usize>,
+    /// Log workers that could be removed after an idle grace period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scale_down_observation: Option<ScaleDownObservationConfig>,
 }
 
 impl Default for SchedulingConfig {
@@ -167,6 +173,24 @@ impl Default for SchedulingConfig {
             max_placement_attempts: 3,
             max_launches_per_workspace: 64,
             max_launches_in_flight: 256,
+            observe_scale_up_max_workers: None,
+            scale_down_observation: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScaleDownObservationConfig {
+    pub idle_grace_seconds: u64,
+    pub min_workers: usize,
+}
+
+impl Default for ScaleDownObservationConfig {
+    fn default() -> Self {
+        Self {
+            idle_grace_seconds: 300,
+            min_workers: 1,
         }
     }
 }
@@ -217,6 +241,18 @@ impl NodeSchedulerConfig {
             || timeouts.boot_seconds == 0
         {
             return Err("nodes.rpc_timeouts values must be greater than zero".to_string());
+        }
+        if self
+            .scheduling
+            .scale_down_observation
+            .is_some_and(|observation| {
+                observation.idle_grace_seconds == 0 || observation.min_workers == 0
+            })
+        {
+            return Err("scale_down_observation idle_grace_seconds and min_workers must be greater than zero".to_string());
+        }
+        if self.scheduling.observe_scale_up_max_workers == Some(0) {
+            return Err("observe_scale_up_max_workers must be greater than zero".to_owned());
         }
         Ok(())
     }

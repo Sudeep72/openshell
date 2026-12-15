@@ -178,6 +178,38 @@ Placement runs in memory over the scheduler's live node view
    authoritative; if a node refuses, placement falls through to the next ranked
    candidate.
 
+### Autoscaler POC on GKE
+
+Use a dedicated worker pool for sandboxd. Disable GKE Cluster Autoscaler on each
+pool that the OpenShell autoscaler manages so only one controller sets its size.
+GKE can continue autoscaling other pools. If Terraform provisions the worker
+pool, omit its GKE autoscaling block and configure Terraform to leave the live
+size to the OpenShell autoscaler.
+
+For an existing GKE worker pool, disable and verify GKE autoscaling with:
+
+```shell
+gcloud container clusters update "$CLUSTER" --location "$LOCATION" \
+  --node-pool "$WORKER_POOL" --no-enable-autoscaling
+gcloud container node-pools describe "$WORKER_POOL" --cluster "$CLUSTER" \
+  --location "$LOCATION" --format='value(autoscaling.enabled)'
+```
+
+An empty result or `False` means GKE autoscaling is disabled. Limit sandboxd
+discovery to the dedicated pool so the gateway applies the worker floor to that
+pool. Enable scale-down observation through `sandboxd.scheduling.scale_down_observation`
+under the Kubernetes driver configuration. Recommendations appear in the gateway
+logs and leave workers untouched. Before enabling actual removal, verify that a
+sandbox can restore any data it must retain after its worker is deleted.
+
+Run the resize controller on a control pool so it stays available while worker
+capacity changes. It can use Workload Identity to read the dedicated instance
+group's target size and resize the POC pool. Use the gateway's
+`openshell_sandboxd_scale_up_recommendations_total` counter as the demand signal
+and compare each recommendation with GKE's current target before requesting an
+increase. Sandbox creation can still return a capacity error while the new
+worker starts.
+
 ## TODO
 
 - [x] **Local OCI image cache**: digest-addressed read-only ext4 disks shared

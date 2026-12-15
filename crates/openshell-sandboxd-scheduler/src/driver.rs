@@ -52,9 +52,11 @@ use tokio::sync::{Mutex, Semaphore, broadcast, watch};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
+use crate::autoscaling::observed_scale_up_target;
+use crate::autoscaling::scale_down::ScaleDownObserver;
 use crate::boundary::NodeBoundarySpec;
 use crate::config::NodeSchedulerConfig;
-use crate::nodes::NodePool;
+use crate::nodes::{NodePool, has_supported_backend};
 use crate::scheduler::{Demand, rank};
 
 const WORKDIR: &str = "/sandbox";
@@ -406,6 +408,7 @@ impl NodeSchedulerDriver {
                     "no openshell-sandboxd daemon is connected",
                 ));
             }
+            self.observe_scale_up(record, generation, demand);
             return Err(Status::resource_exhausted(
                 "no node has capacity for this sandbox",
             ));
@@ -452,7 +455,40 @@ impl NodeSchedulerDriver {
                 }
             }
         }
+        if pinned.is_none() && last_error.code() == tonic::Code::ResourceExhausted {
+            self.observe_scale_up(record, generation, demand);
+        }
         Err(last_error)
+    }
+
+    fn observe_scale_up(&self, record: &SandboxPlacement, generation: &str, demand: Demand) {
+        let Some(max_workers) = self.config.scheduling.observe_scale_up_max_workers else {
+            return;
+        };
+        let Some(workers) = self.nodes.complete_snapshot() else {
+            return;
+        };
+        if let Some(target_workers) =
+            observed_scale_up_target(demand, &workers, max_workers, &self.evidence)
+        {
+            metrics::counter!(
+                "openshell_sandboxd_scale_up_recommendations_total",
+                "current_workers" => workers.len().to_string(),
+                "target_workers" => target_workers.to_string()
+            )
+            .increment(1);
+            info!(
+                event = "sandboxd_scale_up_recommended",
+                mode = "observe",
+                reason = "sandbox_fits_new_worker",
+                sandbox_id = %record.sandbox_id,
+                %generation,
+                current_workers = workers.len(),
+                target_workers,
+                max_workers,
+                "Sandboxd recommends adding a worker for an unplaced sandbox"
+            );
+        }
     }
 
     async fn launch(
@@ -1148,11 +1184,23 @@ impl NodeSchedulerDriver {
         outcome
     }
 
-    async fn reconcile(&self) {
+    async fn reconcile(&self, scale_down: Option<&mut ScaleDownObserver>) {
         let Ok(records) = self.store.list().await else {
+            if let Some(observer) = scale_down {
+                observer.reset("placement_store_unavailable");
+            }
             return;
         };
         let nodes = self.nodes.last_statuses();
+        if let Some(observer) = scale_down {
+            observer.observe(
+                Instant::now(),
+                nodes.values().filter_map(|(status, fresh)| {
+                    (*fresh && has_supported_backend(status, &self.evidence)).then_some(status)
+                }),
+                &records,
+            );
+        }
         for record in records {
             match record.phase {
                 PlacementPhase::Failed if record.reservation_id.is_some() => {
@@ -1265,6 +1313,11 @@ impl NodeSchedulerDriver {
         let mut reconcile_shutdown = shutdown;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(RECONCILE_INTERVAL);
+            let mut scale_down = driver
+                .config
+                .scheduling
+                .scale_down_observation
+                .map(ScaleDownObserver::new);
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {}
@@ -1274,7 +1327,7 @@ impl NodeSchedulerDriver {
                         }
                     }
                 }
-                driver.reconcile().await;
+                driver.reconcile(scale_down.as_mut()).await;
             }
         });
     }
