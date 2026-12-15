@@ -160,6 +160,11 @@ mod session {
     }
 
     /// Exact token profile. The profile chooses both the JOSE `typ` and JWT `aud`.
+    ///
+    /// `Gateway` and `Sandbox` are held by the supervisor
+    /// ([`SessionComponent::OpenShellSupervisor`]); `Sandbox` is named for the
+    /// sandbox it acts for, not for the sandbox runtime. `Join` and `Runtime`
+    /// are held by the sandbox runtime ([`SessionComponent::OpenShellSandbox`]).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SessionTokenProfile {
         Gateway,
@@ -881,9 +886,6 @@ mod session {
             identity: &SandboxRuntimeIdentity,
             ttl: Duration,
         ) -> Result<MintedSessionToken, SessionJwtError> {
-            if ttl < Duration::from_secs(1) || ttl > MAX_JOIN_TOKEN_TTL {
-                return Err(SessionJwtError::InvalidLifetime);
-            }
             self.mint_with_ttl(
                 SessionTokenProfile::Join,
                 identity,
@@ -1133,6 +1135,18 @@ mod session {
             ttl_override: Option<Duration>,
         ) -> Result<MintedSessionToken, SessionJwtError> {
             let ttl = ttl_override.or_else(|| profile.default_ttl(self.ttl));
+            // Mint only what the verifier accepts for this profile. Lifetimes
+            // are whole seconds, so anything under one second would expire at
+            // issue.
+            match ttl {
+                Some(ttl) if ttl.as_secs() == 0 || ttl > profile.max_ttl() => {
+                    return Err(SessionJwtError::InvalidLifetime);
+                }
+                None if profile.requires_expiration() => {
+                    return Err(SessionJwtError::InvalidLifetime);
+                }
+                _ => {}
+            }
             let expires_at = ttl.map_or(0, |ttl| {
                 issued_at.saturating_add(i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX))
             });
@@ -2299,6 +2313,36 @@ mod tests {
             )
             .expect("token");
             assert_eq!(verifier.verify(&token), Err(SessionJwtError::InvalidToken));
+        }
+
+        #[test]
+        fn issuer_refuses_lifetimes_its_verifier_would_reject() {
+            let key = openshell_crypto::pki::generate_keypair_for(&PKCS_ED25519)
+                .expect("generate Ed25519 key");
+            let issuer = SessionJwtIssuer::from_ed25519_pem(
+                key.serialize_pem().unwrap().as_bytes(),
+                "current",
+                "test",
+                None,
+                Arc::new(FixedClock(1_900_000_000)),
+            )
+            .expect("issuer");
+            let identity = SandboxRuntimeIdentity {
+                sandbox_id: SandboxId::parse("sandbox-a").expect("sandbox id"),
+                runtime_generation: SandboxGenerationId::parse("generation-1").expect("gen"),
+                auth_epoch: CredentialEpoch::new(1).expect("epoch"),
+            };
+            for ttl in [
+                std::time::Duration::ZERO,
+                std::time::Duration::from_millis(500),
+                MAX_JOIN_TOKEN_TTL + std::time::Duration::from_secs(1),
+            ] {
+                assert_eq!(
+                    issuer.mint_join_token(&identity, ttl).err(),
+                    Some(SessionJwtError::InvalidLifetime),
+                    "Join TTL {ttl:?}"
+                );
+            }
         }
 
         #[test]

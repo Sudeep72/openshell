@@ -541,9 +541,12 @@ pub async fn handle_redeem_join_token(
             "Join token requires its supervisor",
         ));
     };
+    // `BootstrapJwt` identifies the supervisor's generation-bound gateway
+    // session JWT (as for refresh above), not the Join token: the supervisor
+    // redeems the runtime's Join token while authenticated with that session.
     if !matches!(principal.source, SandboxIdentitySource::BootstrapJwt { .. }) {
         return Err(Status::permission_denied(
-            "Join token requires a gateway session",
+            "Join redemption requires the supervisor's gateway session",
         ));
     }
     let bearer = crate::auth::authenticator::bearer_credential(request.metadata().as_ref())
