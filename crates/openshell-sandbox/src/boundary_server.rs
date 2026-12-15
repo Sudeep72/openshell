@@ -1081,6 +1081,16 @@ mod linux {
     /// Dial only driver-provided addresses of a dedicated supervisor from the
     /// bootstrap. A shared supervisor is reached through
     /// [`run_routed_runtime_control`] instead.
+    /// Select `route` on a shared supervisor with the version 1 route preface.
+    async fn write_route_preface<S: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        route: &str,
+    ) -> io::Result<()> {
+        let preface = openshell_sandbox_backend::runtime_routed::encode_route_preface(route)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+        stream.write_all(&preface).await
+    }
+
     async fn dial_supervisor(config: &BoundaryListenerConfig) -> io::Result<PlainControlStream> {
         match config {
             BoundaryListenerConfig::RuntimeInitiatedTlsTcp { addresses, .. } => {
@@ -1095,12 +1105,7 @@ mod linux {
                 socket_path, route, ..
             } => {
                 let mut stream = tokio::net::UnixStream::connect(socket_path).await?;
-                let preface =
-                    openshell_sandbox_backend::runtime_routed::encode_route_preface(route)
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                        })?;
-                stream.write_all(&preface).await?;
+                write_route_preface(&mut stream, route).await?;
                 Ok(PlainControlStream::Unix(stream.into_std()?))
             }
             BoundaryListenerConfig::RuntimeInitiatedVsock { host_port, .. } => {
@@ -1137,12 +1142,7 @@ mod linux {
                 if let Some(error) = stream.take_error()? {
                     return Err(error);
                 }
-                let preface =
-                    openshell_sandbox_backend::runtime_routed::encode_route_preface(route)
-                        .map_err(|error| {
-                            io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                        })?;
-                stream.write_all(&preface).await?;
+                write_route_preface(&mut stream, route).await?;
                 Ok(PlainControlStream::Unix(stream.into_std()?))
             }
             _ => Err(io::Error::new(
@@ -1558,9 +1558,7 @@ mod linux {
         tokio::net::TcpStream,
         openshell_sandbox_backend::runtime_routed::RouteReply,
     )> {
-        use openshell_sandbox_backend::runtime_routed::{
-            RouteReply, encode_route_preface, negotiate_route,
-        };
+        use openshell_sandbox_backend::runtime_routed::{RouteReply, negotiate_route};
 
         tokio::time::timeout(RUNTIME_ROUTE_HOP_TIMEOUT, async {
             let mut stream = connect_supervisor(&[address]).await?;
@@ -1579,10 +1577,7 @@ mod linux {
                         "Supervisor closed the route negotiation without replying; using the version 1 preface"
                     );
                     let mut stream = connect_supervisor(&[address]).await?;
-                    let preface = encode_route_preface(route).map_err(|error| {
-                        io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                    })?;
-                    stream.write_all(&preface).await?;
+                    write_route_preface(&mut stream, route).await?;
                     Ok((stream, RouteReply::Accept(None)))
                 }
                 negotiated => negotiated.map(|reply| (stream, reply)),
@@ -7535,6 +7530,47 @@ mod linux {
                     .expect("dial configured member"),
                 (member_addr, false)
             );
+        }
+
+        #[tokio::test]
+        async fn runtime_dials_a_routed_unix_supervisor_with_its_route_preface() {
+            let directory = tempfile::tempdir().expect("temporary directory");
+            let (server_tls, client_tls) = stage_test_tls(directory.path(), "routed-unix");
+            let server_config =
+                Arc::new(load_tls_server_config(&server_tls).expect("load runtime TLS identity"));
+            let socket_path = directory.path().join("runtime.sock");
+            let router = RuntimeRouter::bind_unix(&socket_path).expect("bind routed unix");
+            let route = new_route_handle();
+            let _registration = router
+                .register(&route, &client_tls)
+                .expect("register route");
+            let dial = |route: String| {
+                let config = BoundaryListenerConfig::RuntimeInitiatedRoutedUnix {
+                    socket_path: socket_path.clone(),
+                    route,
+                    tls: server_tls.clone(),
+                };
+                let server_config = server_config.clone();
+                async move {
+                    let stream = dial_supervisor(&config).await?;
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ControlStream::PendingTls {
+                            stream,
+                            server_config,
+                        }
+                        .establish_async(&tokio::runtime::Handle::current()),
+                    )
+                    .await
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+                    .map(drop)
+                }
+            };
+
+            // Only the supervisor expecting this route completes the pinned
+            // handshake.
+            dial(route).await.expect("routed unix dial");
+            assert!(dial(new_route_handle()).await.is_err());
         }
 
         #[tokio::test]

@@ -446,7 +446,7 @@ impl RuntimeRouter {
         })?;
         let routes = Arc::new(Mutex::new(Routes::default()));
         let accept_task = runtime
-            .spawn(accept_unix_loop(listener, routes.clone()).with_current_subscriber())
+            .spawn(accept_loop(listener, routes.clone()).with_current_subscriber())
             .abort_handle();
         let socket_path = path.to_path_buf();
         tracing::info!(
@@ -681,15 +681,42 @@ fn bind_tcp(address: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
 }
 
 /// Route each accepted socket within global and per-handle handshake bounds.
-async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes>>) {
+/// A listener the router accepts runtime connections from.
+trait RuntimeListener: Send + 'static {
+    type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
+
+    fn accept_runtime(&self) -> impl Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl RuntimeListener for tokio::net::TcpListener {
+    type Stream = tokio::net::TcpStream;
+
+    async fn accept_runtime(&self) -> std::io::Result<Self::Stream> {
+        let (stream, _) = self.accept().await?;
+        openshell_core::net::set_tcp_nodelay_best_effort(&stream);
+        crate::runtime::enable_boundary_tcp_keepalive(&stream);
+        Ok(stream)
+    }
+}
+
+#[cfg(unix)]
+impl RuntimeListener for tokio::net::UnixListener {
+    type Stream = tokio::net::UnixStream;
+
+    async fn accept_runtime(&self) -> std::io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+async fn accept_loop<L: RuntimeListener>(listener: L, routes: Arc<Mutex<Routes>>) {
     let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
     // Owned here so aborting the listener also cancels pending handshakes.
     let mut handshakes = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
+            accepted = listener.accept_runtime() => {
                 let stream = match accepted {
-                    Ok((stream, _)) => stream,
+                    Ok(stream) => stream,
                     Err(error) => {
                         // Descriptor exhaustion and similar errors are transient.
                         tracing::warn!(%error, "routed runtime accept failed");
@@ -701,8 +728,6 @@ async fn accept_loop(listener: tokio::net::TcpListener, routes: Arc<Mutex<Routes
                     tracing::debug!("routed runtime handshake limit reached; closing connection");
                     continue;
                 };
-                openshell_core::net::set_tcp_nodelay_best_effort(&stream);
-                crate::runtime::enable_boundary_tcp_keepalive(&stream);
                 let routes = routes.clone();
                 handshakes.spawn(async move {
                     if let Err(error) = route_connection(stream, &routes, permit).await {
@@ -754,37 +779,6 @@ fn bind_unix_socket(path: &std::path::Path) -> std::io::Result<(tokio::net::Unix
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
     let inode = std::fs::symlink_metadata(path)?.ino();
     Ok((listener, inode))
-}
-
-#[cfg(unix)]
-async fn accept_unix_loop(listener: tokio::net::UnixListener, routes: Arc<Mutex<Routes>>) {
-    let pending = Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES));
-    let mut handshakes = tokio::task::JoinSet::new();
-    loop {
-        tokio::select! {
-            accepted = listener.accept() => {
-                let stream = match accepted {
-                    Ok((stream, _)) => stream,
-                    Err(error) => {
-                        tracing::warn!(%error, "routed runtime unix accept failed");
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
-                    }
-                };
-                let Ok(permit) = pending.clone().try_acquire_owned() else {
-                    tracing::debug!("routed runtime handshake limit reached; closing connection");
-                    continue;
-                };
-                let routes = routes.clone();
-                handshakes.spawn(async move {
-                    if let Err(error) = route_connection(stream, &routes, permit).await {
-                        tracing::debug!(%error, "rejected routed runtime unix connection");
-                    }
-                }.with_current_subscriber());
-            }
-            Some(_) = handshakes.join_next(), if !handshakes.is_empty() => {}
-        }
-    }
 }
 
 async fn route_connection<S>(
