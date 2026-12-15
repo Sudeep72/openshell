@@ -3,6 +3,7 @@
 
 //! Gateway-owned compute orchestration over a pluggable compute backend.
 
+pub(crate) mod capacity;
 pub mod driver_config;
 mod image_update;
 pub mod lease;
@@ -1364,6 +1365,7 @@ pub struct ComputeRuntime {
     driver: TracedDriver,
     image_update_driver: Option<SharedComputeDriverConfigurationUpdates>,
     app_endpoint_resolver: Option<SharedComputeDriverAppEndpoints>,
+    sandbox_capacity: Option<Arc<dyn openshell_core::sandbox_capacity::SandboxCapacityProvider>>,
     driver_info: ComputeDriverInfoSnapshot,
     telemetry_compute_driver: TelemetryComputeDriver,
     driver_process: Option<Arc<ManagedDriverProcess>>,
@@ -1488,6 +1490,7 @@ impl ComputeRuntime {
             driver: TracedDriver::new(driver, driver_name),
             image_update_driver: None,
             app_endpoint_resolver: None,
+            sandbox_capacity: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig::default(),
             admission_acknowledgement: capabilities.resource_admission_policy,
             driver_info,
@@ -1700,6 +1703,14 @@ impl ComputeRuntime {
         resolver: Option<SharedComputeDriverAppEndpoints>,
     ) -> Self {
         self.app_endpoint_resolver = resolver;
+        self
+    }
+
+    pub(crate) fn with_sandbox_capacity(
+        mut self,
+        provider: Option<Arc<dyn openshell_core::sandbox_capacity::SandboxCapacityProvider>>,
+    ) -> Self {
+        self.sandbox_capacity = provider;
         self
     }
 
@@ -2169,7 +2180,7 @@ impl ComputeRuntime {
         // workspace, and the token is a bearer credential for the staged
         // archive. The driver gets the resolved path instead, on its own copy.
         let staging_token = take_public_staging_token(&mut sandbox, &self.driver_info.name);
-        let mut staged = staging_token
+        let staged = staging_token
             .map(|token| self.rootfs_tar_staging.consume(&token))
             .transpose()?;
 
@@ -2182,6 +2193,13 @@ impl ComputeRuntime {
         if let Some(staged) = staged.as_ref() {
             set_rootfs_tar_path(&mut driver_sandbox, staged.path());
         }
+        let wait_for_worker = if let Some(provider) = &self.sandbox_capacity
+            && staged.is_none()
+        {
+            !provider.has_capacity(&driver_sandbox)?
+        } else {
+            false
+        };
 
         // Create with MustCreate condition to prevent duplicate creation race
         self.sandbox_index.update_from_sandbox(&sandbox);
@@ -2276,6 +2294,29 @@ impl ComputeRuntime {
             spec.await_main_process_attachment = await_main_process_attachment;
             spec.launch_authentication = launch_authentication.unwrap_or_default();
         }
+        if wait_for_worker {
+            return self
+                .queue_for_worker_capacity(&sandbox, await_main_process_attachment)
+                .await;
+        }
+        Box::pin(self.dispatch_sandbox_create(sandbox, driver_sandbox, staged, lifecycle_guard))
+            .await
+    }
+
+    async fn dispatch_sandbox_create(
+        &self,
+        mut sandbox: Sandbox,
+        driver_sandbox: DriverSandbox,
+        mut staged: Option<rootfs_tar::StagedRootfsTar>,
+        lifecycle_guard: SandboxLifecycleGuard,
+    ) -> Result<Sandbox, Status> {
+        let sandbox_id = sandbox.object_id().to_string();
+        let already_accepted = capacity::waiting_for_worker(&sandbox).is_some();
+        let can_wait = self.sandbox_capacity.is_some() && staged.is_none();
+        let await_attachment = driver_sandbox
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.await_main_process_attachment);
         let result = Box::pin(self.await_provisioning_operation(
             &sandbox,
             self.driver.call_owned(
@@ -2313,6 +2354,24 @@ impl ComputeRuntime {
                 if committed_warm_binding(&settled).is_some() {
                     provisioning_operation::ensure_current_result(&settled, &settled)?;
                     return Ok(*settled);
+                }
+                if can_wait
+                    && status
+                        .metadata()
+                        .contains_key(openshell_core::sandbox_capacity::WORKER_CAPACITY_ERROR)
+                {
+                    return self
+                        .queue_for_worker_capacity(&settled, await_attachment)
+                        .await;
+                }
+                if already_accepted {
+                    self.mark_sandbox_error(
+                        &settled,
+                        "LaunchFailed",
+                        "The sandbox failed to start after worker capacity became available",
+                    )
+                    .await;
+                    return Err(status);
                 }
                 let status = match status.code() {
                     Code::AlreadyExists => Status::already_exists("sandbox already exists"),
@@ -4870,6 +4929,9 @@ impl ComputeRuntime {
                 );
                 continue;
             }
+            if capacity::waiting_for_worker(&sandbox).is_some() {
+                continue;
+            }
             let phase = SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown);
             let recoverable_error =
                 phase == SandboxPhase::Error && is_recoverable_error_reason(&sandbox);
@@ -7411,6 +7473,9 @@ impl ComputeRuntime {
             }
 
             let sandbox = decode_sandbox_record(&current_record)?;
+            if capacity::waiting_for_worker(&sandbox).is_some() {
+                return Ok(());
+            }
             if self
                 .pending_driver_operation_blocks_cleanup(&sandbox)
                 .await?
@@ -8479,6 +8544,9 @@ fn apply_driver_snapshot(
     session_connected: bool,
     driver_reports_runtime_readiness: bool,
 ) {
+    if capacity::waiting_for_worker(sandbox).is_some() {
+        return;
+    }
     // Endpoint results belong to the gateway. A driver reports infrastructure
     // and runtime state, so a full driver snapshot must preserve these records.
     let endpoint_statuses = sandbox
@@ -8723,6 +8791,10 @@ fn admitted_provisioning(
 
 /// Configuration readiness is independent of compute/container readiness.
 pub fn apply_configuration_readiness(sandbox: &mut Sandbox) {
+    if capacity::waiting_for_worker(sandbox).is_some() {
+        capacity::apply_waiting_condition(sandbox);
+        return;
+    }
     use openshell_core::proto::ConfigurationAdmissionState;
     let Some(status) = sandbox.status.as_mut() else {
         return;
@@ -9563,6 +9635,7 @@ pub fn new_test_runtime_with_driver(
         driver: TracedDriver::new(driver, "test".to_string()),
         image_update_driver: None,
         app_endpoint_resolver: None,
+        sandbox_capacity: None,
         admission: openshell_core::resource_admission::DriverAdmissionConfig {
             allow_driver_config: true,
             ..Default::default()
@@ -11114,6 +11187,7 @@ mod tests {
             driver: TracedDriver::new(driver, "test-driver".to_string()),
             image_update_driver: None,
             app_endpoint_resolver: None,
+            sandbox_capacity: None,
             admission: openshell_core::resource_admission::DriverAdmissionConfig {
                 allow_driver_config: true,
                 ..Default::default()
@@ -21215,6 +21289,70 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn queued_create_survives_reconciliation_and_claims_fresh_preparation_budget() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = seed_provisioning_attempt(&runtime).await;
+        runtime
+            .queue_for_worker_capacity(&sandbox, true)
+            .await
+            .unwrap();
+
+        runtime
+            .reconcile_provisioning_deadlines(openshell_core::time::now_ms())
+            .await
+            .unwrap();
+        runtime
+            .reconcile_store_with_backend(Duration::ZERO)
+            .await
+            .unwrap();
+        let queued = runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(capacity::waiting_for_worker(&queued), Some(true));
+        assert!(
+            queued
+                .status
+                .as_ref()
+                .unwrap()
+                .conditions
+                .iter()
+                .any(|condition| condition.reason == "WaitingForWorkerCapacity")
+        );
+
+        let competing = runtime.clone();
+        let claim = |runtime: ComputeRuntime| {
+            let queued = queued.clone();
+            async move {
+                runtime
+                    .await_provisioning_operation(&queued, async { Ok(()) })
+                    .await
+            }
+        };
+        let (one, two) = tokio::join!(claim(runtime.clone()), claim(competing));
+        assert_ne!(one.is_ok(), two.is_ok());
+        let (_, dispatched) = one.or(two).unwrap();
+        assert_eq!(capacity::waiting_for_worker(&dispatched), None);
+        let deadline = dispatched
+            .status
+            .as_ref()
+            .unwrap()
+            .provisioning
+            .as_ref()
+            .unwrap()
+            .preparation_deadline
+            .as_ref()
+            .unwrap();
+        assert!(
+            openshell_core::time::timestamp_to_millis(deadline).unwrap()
+                > openshell_core::time::now_ms()
+        );
     }
 
     async fn wait_driver_pending(runtime: &ComputeRuntime, id: &str, pending: bool) -> Sandbox {

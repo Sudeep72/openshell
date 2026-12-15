@@ -306,6 +306,28 @@ impl NodeSchedulerDriver {
         })
     }
 
+    #[must_use]
+    pub fn capacity_waiting_enabled(&self) -> bool {
+        self.config.scheduling.worker_capacity.is_some()
+    }
+
+    fn worker_template(&self) -> Result<crate::scheduler::NodeView, Status> {
+        let worker =
+            self.config.scheduling.worker_capacity.ok_or_else(|| {
+                Status::unimplemented("capacity waiting is disabled for sandboxd")
+            })?;
+        Ok(crate::scheduler::NodeView {
+            connected: true,
+            backend_supported: true,
+            max_instances: worker.max_instances,
+            free_vcpus: i64::from(worker.vcpus),
+            free_cpu_millis: i64::from(worker.cpu_millis),
+            free_memory_mib: i64::try_from(worker.memory_mib).unwrap_or(i64::MAX),
+            free_disk_mib: i64::try_from(worker.disk_mib).unwrap_or(i64::MAX),
+            ..Default::default()
+        })
+    }
+
     fn image(&self, sandbox: &DriverSandbox) -> String {
         sandbox
             .spec
@@ -403,6 +425,9 @@ impl NodeSchedulerDriver {
             |node| vec![node.to_string()],
         );
         if candidates.is_empty() {
+            if pinned.is_none() && self.capacity_waiting_enabled() {
+                return Err(wait_for_worker_capacity());
+            }
             if !self.nodes.any_connected() {
                 return Err(Status::unavailable(
                     "no openshell-sandboxd daemon is connected",
@@ -415,12 +440,14 @@ impl NodeSchedulerDriver {
         }
         let reservation_id = format!("{}.{generation}", record.sandbox_id);
         let mut last_error = Status::resource_exhausted("no node accepted the reservation");
+        let mut other_error = None;
         for node_name in candidates
             .into_iter()
             .take(self.config.scheduling.max_placement_attempts.max(1))
         {
             let Some(node) = self.nodes.by_name(&node_name) else {
                 last_error = Status::unavailable(format!("node {node_name} is not connected"));
+                other_error = Some(last_error.clone());
                 continue;
             };
             let result = node
@@ -451,9 +478,15 @@ impl NodeSchedulerDriver {
                 }
                 Err(status) => {
                     warn!(node = %node_name, error = %status.message(), "node refused the reservation");
+                    if status.code() != tonic::Code::ResourceExhausted {
+                        other_error = Some(status.clone());
+                    }
                     last_error = status;
                 }
             }
+        }
+        if pinned.is_none() && self.capacity_waiting_enabled() {
+            return Err(other_error.unwrap_or_else(wait_for_worker_capacity));
         }
         if pinned.is_none() && last_error.code() == tonic::Code::ResourceExhausted {
             self.observe_scale_up(record, generation, demand);
@@ -1333,6 +1366,91 @@ impl NodeSchedulerDriver {
     }
 }
 
+fn wait_for_worker_capacity() -> Status {
+    let mut status = Status::resource_exhausted("no node has capacity for this sandbox");
+    status.metadata_mut().insert(
+        openshell_core::sandbox_capacity::WORKER_CAPACITY_ERROR,
+        tonic::metadata::MetadataValue::from_static("true"),
+    );
+    status
+}
+
+impl openshell_core::sandbox_capacity::SandboxCapacityProvider for NodeSchedulerService {
+    fn has_capacity(&self, sandbox: &DriverSandbox) -> Result<bool, Status> {
+        let demand = self.demand(sandbox)?;
+        if !self.worker_template()?.fits(demand) {
+            return Err(Status::failed_precondition(
+                "sandbox resources exceed the configured microVM worker capacity",
+            ));
+        }
+        Ok(self.nodes.views().iter().any(|worker| worker.fits(demand)))
+    }
+
+    fn capacity_demand(
+        &self,
+        waiting: &[DriverSandbox],
+    ) -> Result<openshell_core::sandbox_capacity::CapacityDemand, Status> {
+        let template = self.worker_template()?;
+        let statuses = self.nodes.complete_snapshot().ok_or_else(|| {
+            Status::unavailable("waiting for fresh sandboxd worker capacity reports")
+        })?;
+        if statuses.is_empty() {
+            return Err(Status::unavailable(
+                "no sandboxd worker has reported capacity",
+            ));
+        }
+        let mut names = HashSet::with_capacity(statuses.len());
+        for status in &statuses {
+            if !names.insert(&status.node_name) || status.committed.is_none() {
+                return Err(Status::unavailable(
+                    "worker capacity reports are incomplete",
+                ));
+            }
+            if !has_supported_backend(status, &self.evidence)
+                || status.max_instances != template.max_instances
+                || status.allocatable.as_ref().is_none_or(|capacity| {
+                    i64::from(capacity.vcpus) != template.free_vcpus
+                        || i64::from(capacity.cpu_millis) != template.free_cpu_millis
+                        || i64::try_from(capacity.memory_mib).ok() != Some(template.free_memory_mib)
+                        || i64::try_from(capacity.disk_mib).ok() != Some(template.free_disk_mib)
+                })
+            {
+                return Err(Status::failed_precondition(
+                    "a sandboxd worker does not match the configured autoscaling capacity",
+                ));
+            }
+        }
+        let workers = statuses
+            .iter()
+            .map(|status| crate::nodes::view_of(status, &self.evidence))
+            .collect::<Vec<_>>();
+        let pending = waiting
+            .iter()
+            .map(|sandbox| self.demand(sandbox))
+            .collect::<Result<Vec<_>, _>>()?;
+        let plan =
+            crate::autoscaling::plan_scale_out(&pending, &workers, &template, 0, pending.len());
+        let count = |count: usize| u32::try_from(count).unwrap_or(u32::MAX);
+        let demand = openshell_core::sandbox_capacity::CapacityDemand {
+            ready_workers: count(
+                workers
+                    .iter()
+                    .filter(|worker| worker.backend_supported && !worker.draining)
+                    .count(),
+            ),
+            waiting_sandboxes: count(pending.len()),
+            desired_workers: count(workers.len().saturating_add(plan.additional_workers)),
+        };
+        metrics::gauge!("openshell_sandboxd_capacity_ready_workers")
+            .set(f64::from(demand.ready_workers));
+        metrics::gauge!("openshell_sandboxd_capacity_waiting_sandboxes")
+            .set(f64::from(demand.waiting_sandboxes));
+        metrics::gauge!("openshell_sandboxd_capacity_desired_workers")
+            .set(f64::from(demand.desired_workers));
+        Ok(demand)
+    }
+}
+
 fn runtime_identity(node: &str, sandbox_id: &str) -> String {
     format!("openshell-sandboxd/{node}/{sandbox_id}")
 }
@@ -1491,7 +1609,9 @@ impl ComputeDriver for NodeSchedulerService {
             stored_spec(&sandbox),
         );
         record.node.clone_from(&pinned);
-        record.resource_version = self.store.put(&record).await.map_err(store_error)?;
+        if existing.is_some() || !self.capacity_waiting_enabled() {
+            record.resource_version = self.store.put(&record).await.map_err(store_error)?;
+        }
         let runtime_identity = self
             .launch(record, &sandbox, authentication, pinned)
             .await?;

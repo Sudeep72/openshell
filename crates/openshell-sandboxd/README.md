@@ -202,13 +202,12 @@ under the Kubernetes driver configuration. Recommendations appear in the gateway
 logs and leave workers untouched. Before enabling actual removal, verify that a
 sandbox can restore any data it must retain after its worker is deleted.
 
-Run the resize controller on a control pool so it stays available while worker
-capacity changes. It can use Workload Identity to read the dedicated instance
-group's target size and resize the POC pool. Use the gateway's
-`openshell_sandboxd_scale_up_recommendations_total` counter as the demand signal
-and compare each recommendation with GKE's current target before requesting an
-increase. Sandbox creation can still return a capacity error while the new
-worker starts.
+Run the OpenShell Cluster Autoscaler (OCA) on a control pool so it stays available
+while worker capacity changes. Configure `sandboxd.scheduling.worker_capacity`
+with one worker's usable capacity. OCA reads `GetSandboxCapacityDemand` from the
+gateway with mTLS and uses GKE Workload Identity to read and increase the worker
+pool target. A create waiting for space stays in `Provisioning` until a sandboxd
+worker can reserve capacity. See [OCA deployment](../../deploy/kube/sandboxd-autoscaler/README.md).
 
 ## TODO
 

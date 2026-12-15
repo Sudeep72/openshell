@@ -291,6 +291,9 @@ impl openshell_server::ComputeDriverFactory for KubernetesFactory {
                 )
                 .await
                 .map_err(|error| openshell_core::Error::execution(error.to_string()))?;
+            if service.capacity_waiting_enabled() {
+                context.register_sandbox_capacity(service.clone())?;
+            }
             return Ok((
                 openshell_server::ComputeDriverInstance::InProcess(service),
                 None,

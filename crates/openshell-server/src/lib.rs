@@ -1414,6 +1414,12 @@ pub(crate) async fn run_server(
     }
 
     startup_tx.send_replace(true);
+    if state.compute.capacity_waiting_enabled() {
+        tokio::spawn(compute::capacity::run_capacity_queue(
+            state.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
     if !store.is_single_replica() {
@@ -2473,6 +2479,8 @@ pub struct ComputeDriverBuildContext<'a> {
     shared_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     dedicated_warm_supervision: &'a OnceLock<openshell_supervisor_control::SharedSupervision>,
     app_endpoint_resolver: &'a OnceLock<SharedComputeDriverAppEndpoints>,
+    sandbox_capacity:
+        &'a OnceLock<Arc<dyn openshell_core::sandbox_capacity::SandboxCapacityProvider>>,
     /// Recovery deadline from `[openshell.gateway.supervisor_pool]`, when
     /// configured.
     supervisor_recovery_timeout_secs: Option<u32>,
@@ -2520,6 +2528,16 @@ impl ComputeDriverBuildContext<'_> {
         self.app_endpoint_resolver
             .set(resolver)
             .map_err(|_| Error::config("application endpoint resolver already registered"))
+    }
+
+    /// Register capacity planning for an in-process compute driver.
+    pub fn register_sandbox_capacity(
+        &self,
+        provider: Arc<dyn openshell_core::sandbox_capacity::SandboxCapacityProvider>,
+    ) -> Result<()> {
+        self.sandbox_capacity
+            .set(provider)
+            .map_err(|_| Error::config("sandbox capacity provider already registered"))
     }
 
     /// Whether this gateway can mint authenticated runtime launch material.
@@ -2706,6 +2724,7 @@ async fn build_compute_runtime(
             let shared_supervision = OnceLock::new();
             let dedicated_warm_supervision = OnceLock::new();
             let app_endpoint_resolver = OnceLock::new();
+            let sandbox_capacity = OnceLock::new();
             let build_context = ComputeDriverBuildContext {
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
@@ -2718,6 +2737,7 @@ async fn build_compute_runtime(
                 shared_supervision: &shared_supervision,
                 dedicated_warm_supervision: &dedicated_warm_supervision,
                 app_endpoint_resolver: &app_endpoint_resolver,
+                sandbox_capacity: &sandbox_capacity,
                 gateway_launch_signing_enabled: config.gateway_jwt.is_some(),
                 supervisor_recovery_timeout_secs: supervisor_pool
                     .and_then(|pool| pool.recovery_timeout_secs),
@@ -2760,6 +2780,7 @@ async fn build_compute_runtime(
                 .with_dedicated_warm_supervision(dedicated_warm_supervision.into_inner())
                 .with_supervisor_host(supervisor_host)
                 .with_image_update_driver(image_updates)
+                .with_sandbox_capacity(sandbox_capacity.into_inner())
                 .with_app_endpoint_resolver(app_endpoint_resolver.into_inner()),
                 ComputeDriverInstance::ManagedRemote(_) if supervisor_host.is_some() => {
                     return Err(Error::config(
@@ -3427,6 +3448,7 @@ mod tests {
                 image_preparation_timeout: Duration::from_mins(30),
                 dedicated_warm_supervision: &std::sync::OnceLock::new(),
                 app_endpoint_resolver: &std::sync::OnceLock::new(),
+                sandbox_capacity: &std::sync::OnceLock::new(),
                 supervisor_recovery_timeout_secs: configured,
                 supervisor_pool_limits: limits,
                 gateway_launch_signing_enabled: false,

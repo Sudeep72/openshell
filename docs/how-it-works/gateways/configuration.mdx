@@ -1826,6 +1826,32 @@ It also increments `openshell_sandboxd_scale_up_recommendations_total` with
 the recommendation. The gateway does not resize the pool or change launch
 behavior.
 
+For API-driven scale-out on a dedicated, homogeneous sandboxd worker pool,
+configure the usable capacity of one worker:
+
+```toml
+[openshell.drivers.kubernetes.sandboxd.scheduling.worker_capacity]
+max_instances = 4
+vcpus = 8
+cpu_millis = 8000
+memory_mib = 16384
+disk_mib = 32768
+```
+
+Match these values to the sandboxd DaemonSet's reported allocatable capacity.
+Enable this table after upgrading every gateway replica. A sandbox that fits the
+worker shape can remain in
+`Provisioning` with reason `WaitingForWorkerCapacity` until the gateway can
+reserve space. The image preparation timeout starts when the gateway dispatches
+the launch. The experimental `GetSandboxCapacityDemand` RPC accepts platform
+administrators and capacity-only mTLS grants. It reports readiness, waiting
+sandboxes, and the desired total worker count. This configuration requires at
+least one live sandboxd worker report. The controller can grow the dedicated pool
+as capacity runs out. Successful RPCs update the
+`openshell_sandboxd_capacity_ready_workers`,
+`openshell_sandboxd_capacity_waiting_sandboxes`, and
+`openshell_sandboxd_capacity_desired_workers` gauges.
+
 To log scale-down recommendations, add the following sandboxd scheduling configuration:
 
 ```toml

@@ -95,6 +95,13 @@ Use gateway metadata, deployment values, or the user's setup notes to identify t
 
 Before debugging the compute platform, inspect gateway logs for failures in dependencies initialized before the listener becomes ready.
 
+For sandboxd capacity waits, inspect the sandbox's `WaitingForWorkerCapacity`
+condition, `GetSandboxCapacityDemand` through the direct gateway, and the
+OpenShell Cluster Autoscaler's `oca_reconcile` and `oca_resize_requested` logs.
+Compare the reported ready workers with the provider's target. Check sandboxd
+control connectivity if the gateway returns `UNAVAILABLE` for stale worker
+reports. Verify one controller owns the dedicated worker pool.
+
 The gateway container uses a Distroless Debian runtime. For OS-library
 vulnerability findings, check the deployed image digest and package version;
 deploy a rebuilt gateway image with the patched base. Updating the gateway

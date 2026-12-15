@@ -44,7 +44,8 @@ use openshell_core::proto::{
     GetDraftPolicyRequest, GetDraftPolicyResponse, GetGatewayConfigRequest,
     GetGatewayConfigResponse, GetGatewayInfoRequest, GetGatewayInfoResponse,
     GetProviderProfileRequest, GetProviderRefreshStatusRequest, GetProviderRefreshStatusResponse,
-    GetProviderRequest, GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
+    GetProviderRequest, GetSandboxCapacityDemandRequest, GetSandboxCapacityDemandResponse,
+    GetSandboxConfigRequest, GetSandboxConfigResponse, GetSandboxLogsRequest,
     GetSandboxLogsResponse, GetSandboxPolicyStatusRequest, GetSandboxPolicyStatusResponse,
     GetSandboxProviderEnvironmentRequest, GetSandboxProviderEnvironmentResponse,
     GetSandboxProviderStatusRequest, GetSandboxProviderStatusResponse, GetSandboxRequest,
@@ -278,6 +279,32 @@ impl openshell_core::proto::sandbox_updates_server::SandboxUpdates for OpenShell
 
 #[tonic::async_trait]
 impl OpenShell for OpenShellService {
+    async fn get_sandbox_capacity_demand(
+        &self,
+        request: Request<GetSandboxCapacityDemandRequest>,
+    ) -> Result<Response<GetSandboxCapacityDemandResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        if let crate::auth::principal::Principal::Discovery(reader) = &principal {
+            crate::auth::discovery::authorize_capacity(
+                self.state.config.auth.discovery_grants_file.as_deref(),
+                reader,
+            )
+            .await
+            .map_err(|status| crate::auth::discovery::audit_failure(&principal, status))?;
+        } else {
+            crate::auth::workspace_authz::require_platform_admin(
+                &self.state.admin_role,
+                &principal,
+            )?;
+        }
+        let demand = self.state.compute.sandbox_capacity_demand().await?;
+        Ok(Response::new(GetSandboxCapacityDemandResponse {
+            ready_workers: demand.ready_workers,
+            waiting_sandboxes: demand.waiting_sandboxes,
+            desired_workers: demand.desired_workers,
+        }))
+    }
+
     async fn health(
         &self,
         _request: Request<HealthRequest>,

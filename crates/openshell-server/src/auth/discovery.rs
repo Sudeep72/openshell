@@ -19,6 +19,7 @@ use tonic::Status;
 pub const MAX_WORKSPACES: usize = 64;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 static NEXT_WARNING_MS: AtomicI64 = AtomicI64::new(0);
+const CAPACITY_METHOD: &str = "/openshell.v1.OpenShell/GetSandboxCapacityDemand";
 
 /// The reserved OU is always restricted, even if its grant configuration is absent.
 pub fn is_certificate(identity: &Identity) -> bool {
@@ -27,6 +28,14 @@ pub fn is_certificate(identity: &Identity) -> bool {
 }
 
 pub fn is_method(path: &str) -> bool {
+    if path == CAPACITY_METHOD {
+        return super::method_authz::lookup(path).is_some_and(|entry| {
+            entry.auth_mode == super::method_authz::AuthMode::Bearer
+                && entry.scope.as_deref() == Some("config:read")
+                && entry.global_role.as_deref() == Some("platform_admin")
+                && entry.workspace_role.is_none()
+        });
+    }
     matches!(
         path,
         "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot"
@@ -53,6 +62,14 @@ pub struct Grant {
     pub workspaces: Vec<String>,
     #[serde(default)]
     pub all_workspaces: bool,
+    #[serde(default)]
+    pub sandbox_capacity: bool,
+}
+
+impl Grant {
+    pub fn allows_method(&self, path: &str) -> bool {
+        is_method(path) && (path == CAPACITY_METHOD) == self.sandbox_capacity
+    }
 }
 
 struct ConfigError {
@@ -118,7 +135,13 @@ async fn read_file(path: &Path) -> Result<Grants, ConfigError> {
                 "finite discovery grants accept at most 64 workspaces",
             ));
         }
-        if reader.all_workspaces != reader.workspaces.is_empty() {
+        if reader.sandbox_capacity {
+            if reader.all_workspaces || !reader.workspaces.is_empty() {
+                return Err(invalid(
+                    "sandbox_capacity grants cannot include workspace routes",
+                ));
+            }
+        } else if reader.all_workspaces != reader.workspaces.is_empty() {
             return Err(invalid(
                 "select either all_workspaces or a nonempty workspaces list",
             ));
@@ -171,6 +194,26 @@ pub async fn grant(path: Option<&Path>, principal: &DiscoveryPrincipal) -> Resul
         .ok_or_else(|| Status::permission_denied("discovery grant revoked or missing"))
 }
 
+pub async fn authorize_method(
+    path: Option<&Path>,
+    principal: &DiscoveryPrincipal,
+    method: &str,
+) -> Result<(), Status> {
+    if grant(path, principal).await?.allows_method(method) {
+        return Ok(());
+    }
+    Err(Status::permission_denied(
+        "discovery grant does not allow this method",
+    ))
+}
+
+pub async fn authorize_capacity(
+    path: Option<&Path>,
+    principal: &DiscoveryPrincipal,
+) -> Result<(), Status> {
+    authorize_method(path, principal, CAPACITY_METHOD).await
+}
+
 /// Return the original status while recording the appropriate denial category.
 pub fn audit_failure(principal: &super::principal::Principal, status: Status) -> Status {
     use super::{
@@ -198,6 +241,24 @@ pub fn audit_failure(principal: &super::principal::Principal, status: Status) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capacity_grants_allow_only_the_aggregate_capacity_rpc() {
+        let mut grant = Grant {
+            certificate_sha256: "a".repeat(64),
+            workspaces: Vec::new(),
+            all_workspaces: false,
+            sandbox_capacity: true,
+        };
+        let service_routes = "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot";
+        assert!(grant.allows_method(CAPACITY_METHOD));
+        assert!(!grant.allows_method(service_routes));
+        assert!(!grant.allows_method("/openshell.v1.OpenShell/CreateSandbox"));
+        grant.sandbox_capacity = false;
+        grant.all_workspaces = true;
+        assert!(!grant.allows_method(CAPACITY_METHOD));
+        assert!(grant.allows_method(service_routes));
+    }
     #[tokio::test]
     async fn initial_configuration_requires_a_regular_valid_mapping_but_allows_no_readers() {
         assert!(validate_configured(None).await.is_ok());
@@ -313,6 +374,7 @@ mod tests {
                     path,
                     "/openshell.v1.ServiceDiscovery/GetServiceRouteSnapshot"
                         | "/openshell.v1.ServiceDiscovery/WatchServiceRoutes"
+                        | CAPACITY_METHOD
                 ),
                 "{path}"
             );

@@ -248,12 +248,36 @@ impl ComputeRuntime {
                     "sandbox phase changed before driver dispatch",
                 ));
             }
+            let waiting = super::capacity::waiting_for_worker(&current);
+            if waiting != super::capacity::waiting_for_worker(starting) {
+                return Err(Status::aborted(
+                    "sandbox capacity wait changed before driver dispatch",
+                ));
+            }
             match self
                 .store
                 .update_message_cas::<Sandbox, _>(
                     starting.object_id(),
                     sandbox_resource_version(&current),
-                    claim_record,
+                    |sandbox| {
+                        if waiting.is_some() {
+                            let now_ms = openshell_core::time::now_ms();
+                            let record = sandbox
+                                .status
+                                .as_mut()
+                                .and_then(|status| status.provisioning.as_mut())
+                                .expect("capacity wait has a provisioning record");
+                            let deadline_ms = now_ms.saturating_add(
+                                i64::from(self.image_preparation_timeout_seconds) * 1000,
+                            );
+                            record.deadline =
+                                openshell_core::time::timestamp_from_millis(deadline_ms).ok();
+                            record.preparation_deadline.clone_from(&record.deadline);
+                            record.capacity_wait_await_main_process_attachment = None;
+                            super::apply_configuration_readiness(sandbox);
+                        }
+                        claim_record(sandbox);
+                    },
                 )
                 .await
             {

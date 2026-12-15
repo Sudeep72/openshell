@@ -161,6 +161,9 @@ pub struct SchedulingConfig {
     /// Maximum pool size when logging scale-up recommendations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observe_scale_up_max_workers: Option<usize>,
+    /// Enable durable capacity waiting using this homogeneous worker pool's usable capacity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker_capacity: Option<WorkerCapacityConfig>,
     /// Log workers that could be removed after an idle grace period.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale_down_observation: Option<ScaleDownObservationConfig>,
@@ -174,9 +177,20 @@ impl Default for SchedulingConfig {
             max_launches_per_workspace: 64,
             max_launches_in_flight: 256,
             observe_scale_up_max_workers: None,
+            worker_capacity: None,
             scale_down_observation: None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCapacityConfig {
+    pub max_instances: u32,
+    pub vcpus: u32,
+    pub cpu_millis: u32,
+    pub memory_mib: u64,
+    pub disk_mib: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,6 +267,15 @@ impl NodeSchedulerConfig {
         }
         if self.scheduling.observe_scale_up_max_workers == Some(0) {
             return Err("observe_scale_up_max_workers must be greater than zero".to_owned());
+        }
+        if let Some(worker) = self.scheduling.worker_capacity
+            && (worker.max_instances == 0
+                || worker.vcpus == 0
+                || worker.cpu_millis == 0
+                || worker.memory_mib == 0
+                || worker.disk_mib == 0)
+        {
+            return Err("worker_capacity values must be greater than zero".to_owned());
         }
         Ok(())
     }

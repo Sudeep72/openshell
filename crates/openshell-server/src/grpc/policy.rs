@@ -3845,7 +3845,7 @@ pub(super) async fn handle_get_gateway_config(
 
 /// Resolve the effective create-time policy without exporting credential state.
 /// Provider refresh and secret delivery remain in the supervisor session.
-pub(super) async fn resolve_sandbox_create_runtime_inputs(
+pub(crate) async fn resolve_sandbox_create_runtime_inputs(
     state: &ServerState,
     sandbox: &Sandbox,
 ) -> Result<crate::compute::SandboxCreateRuntimeInputs, Status> {

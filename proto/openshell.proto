@@ -44,6 +44,17 @@ service OpenShell {
     };
   }
 
+  // Experimental. Read aggregate worker demand across all workspaces for the
+  // configured compute driver. Requires platform administrator access or a
+  // capacity-only mTLS discovery grant.
+  rpc GetSandboxCapacityDemand(GetSandboxCapacityDemandRequest) returns (GetSandboxCapacityDemandResponse) {
+    option (openshell.options.v1.authorization) = {
+      auth_mode: "bearer"
+      scope: "config:read"
+      global_role: "platform_admin"
+    };
+  }
+
   // Create a new sandbox.
   rpc CreateSandbox(CreateSandboxRequest) returns (SandboxResponse) {
     option (openshell.options.v1.authorization) = {
@@ -1113,6 +1124,15 @@ message GetCurrentUserResponse {
 message GetGatewayInfoRequest {}
 
 // Gateway info response.
+message GetSandboxCapacityDemandRequest {}
+
+message GetSandboxCapacityDemandResponse {
+  uint32 ready_workers = 1;
+  uint32 waiting_sandboxes = 2;
+  // Desired total size of the worker pool, including currently ready workers.
+  uint32 desired_workers = 3;
+}
+
 message GetGatewayInfoResponse {
   // Service status.
   ServiceStatus status = 1;
@@ -4519,6 +4539,9 @@ message SandboxProvisioning {
   // restart. Retained after settlement to reject delayed callbacks from an
   // earlier operation on the same attempt and runtime generation.
   string driver_operation_id = 15;
+  // Present while waiting to dispatch a capacity-blocked create. The value
+  // preserves whether the original create requested main process attachment.
+  optional bool capacity_wait_await_main_process_attachment = 16;
 }
 
 // Create-time request to expose one loopback HTTP service in a sandbox.

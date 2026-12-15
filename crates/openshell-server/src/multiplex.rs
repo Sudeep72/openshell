@@ -1392,8 +1392,12 @@ where
                         "discovery certificates may call only discovery methods without bearer credentials",
                     )));
                 }
-                if let Err(status) =
-                    crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
+                if let Err(status) = crate::auth::discovery::authorize_method(
+                    discovery_grants_file.as_deref(),
+                    &reader,
+                    &path,
+                )
+                .await
                 {
                     let principal = Principal::Discovery(reader);
                     let status = audit::with_request(path.clone(), origin(req.headers()), async {
