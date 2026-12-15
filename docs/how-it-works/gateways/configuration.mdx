@@ -913,7 +913,7 @@ On SQLite, writers are serialized regardless of pool size, so a larger ceiling b
 
 ## Shared Supervisor Pool
 
-`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`. The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
+`[openshell.gateway.supervisor_pool]` tunes the shared supervisor pool used with the Kubernetes driver's `supervisor_topology = "gateway"` or `"node"`, and with external drivers that declare [shared supervision](/extensibility/drivers#shared-supervision). The Helm chart renders this table from `supervisor.*` values and rejects a hand-written one.
 
 ```toml
 [openshell.gateway.supervisor_pool]

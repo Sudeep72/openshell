@@ -87,6 +87,26 @@ active driver and negotiated capabilities. See the
 [Extension Driver configuration reference](/how-it-works/gateways/configuration#extension-driver)
 for configuration details.
 
+### Shared Supervision
+
+An external driver can run its sandboxes on the gateway's shared supervisor
+pool instead of starting a supervisor per sandbox. List
+`openshell.compute.shared-supervision` in the driver's supported capabilities.
+The gateway enables it only when gateway TLS and launch signing are configured.
+
+The gateway owns placement, capacity, and withdrawal. Your driver does two
+things on every `CreateSandbox` and `StartSandbox` request:
+
+- Pass `DriverSandboxSpec.shared_supervision` (or
+  `StartSandboxRequest.shared_supervision`) to the workload: the supervisor
+  endpoints, the single-use Join token, and the public proxy CA.
+- Return `SharedSupervisionRuntime` in the response with the workload's
+  resolved identity, provisioning evidence, and resource claims.
+
+A retry of the same generation receives the same Join token while it is
+unused, so a workload your driver already started can still join. Pool limits
+come from `[openshell.gateway.supervisor_pool]`.
+
 ## Credential Drivers
 
 Credential drivers store provider credentials behind opaque handles. The

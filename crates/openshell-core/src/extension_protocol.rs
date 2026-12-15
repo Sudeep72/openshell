@@ -40,6 +40,11 @@ pub const COMPUTE_LAUNCH_AUTHENTICATION: &str = "openshell.compute.launch-authen
 /// Driver stages operator-selected external isolation routes for the supervisor.
 pub const COMPUTE_ISOLATION_BACKEND: &str = "openshell.compute.isolation-backend";
 
+/// Driver runs workloads on the gateway's shared supervisor pool: it passes
+/// `SharedSupervisionLaunch` to the workload and returns
+/// `SharedSupervisionRuntime` facts. The gateway owns placement.
+pub const COMPUTE_SHARED_SUPERVISION: &str = "openshell.compute.shared-supervision";
+
 /// Driver implements `SuspendSandbox` and resuming through `StartSandbox`.
 pub const COMPUTE_SUSPEND_RESUME: &str = "openshell.compute.suspend-resume";
 
@@ -159,6 +164,7 @@ pub fn gateway_metadata(family: ExtensionFamily) -> PeerMetadata {
         ExtensionFamily::Compute => {
             supported_capabilities.push(COMPUTE_LAUNCH_AUTHENTICATION.to_string());
             supported_capabilities.push(COMPUTE_ISOLATION_BACKEND.to_string());
+            supported_capabilities.push(COMPUTE_SHARED_SUPERVISION.to_string());
             supported_capabilities.push(COMPUTE_UPDATE_SANDBOX_CONFIGURATION.to_string());
         }
         ExtensionFamily::SupervisorMiddleware => {

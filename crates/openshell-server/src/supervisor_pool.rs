@@ -108,6 +108,8 @@ const CAPACITY_OBJECT_TYPE: &str = "supervisor_pool_capacity";
 const TRANSITION_ATTEMPTS: usize = 16;
 const CAPACITY_REACHED: &str = "sandbox capacity reached; add supervisors or gateway replicas, \
                                 or raise the supervisor pool limits";
+/// Refusal of an instance whose sandbox no longer runs its generation.
+const GENERATION_ENDED: &str = "sandbox generation is no longer active";
 /// Credential key of an instance's launch material in the credential store.
 const LAUNCH_MATERIAL_KEY: &str = "SHARED_INSTANCE_LAUNCH_MATERIAL";
 
@@ -435,6 +437,8 @@ enum Transition {
     /// The admitted instance record changed or was removed before the owner
     /// was written.
     InstanceChanged,
+    /// The sandbox no longer runs the admitted generation.
+    LifecycleFenced,
     /// The owner record is not what the change was based on.
     OwnerChanged,
 }
@@ -904,11 +908,11 @@ fn material_owner(payload: &AssignmentPayload) -> SecretOwner<'_> {
 
 /// Whether `generation` of `sandbox` can still run: the sandbox exists,
 /// still runs that generation, and is neither stopped nor being deleted.
-fn generation_runs(sandbox: Option<&Sandbox>, generation: &str) -> bool {
+pub fn generation_runs(sandbox: Option<&Sandbox>, generation: &str) -> bool {
     sandbox.is_some_and(|sandbox| {
         !matches!(
             SandboxPhase::try_from(sandbox.phase()).unwrap_or(SandboxPhase::Unknown),
-            SandboxPhase::Stopped | SandboxPhase::Deleting
+            SandboxPhase::Stopped | SandboxPhase::Suspended | SandboxPhase::Deleting
         ) && sandbox
             .metadata
             .as_ref()
@@ -1530,6 +1534,29 @@ impl SupervisorPool {
         };
         for _ in 0..TRANSITION_ATTEMPTS {
             let mut writes = Vec::new();
+            if let Some(record) = admitting
+                && !record.payload.prepared
+            {
+                // Publish only while the sandbox still runs this generation,
+                // in the same write, so a committed stop or delete on any
+                // replica refuses the admission.
+                let sandbox = self
+                    .store
+                    .get_message::<Sandbox>(&record.payload.sandbox_id)
+                    .await?;
+                if !generation_runs(sandbox.as_ref(), &record.payload.generation) {
+                    return Ok(Transition::LifecycleFenced);
+                }
+                writes.push(AtomicWrite::CheckVersion {
+                    object_type: <Sandbox as crate::persistence::ObjectType>::object_type()
+                        .to_string(),
+                    id: record.payload.sandbox_id.clone(),
+                    expected_version: sandbox
+                        .as_ref()
+                        .and_then(|sandbox| sandbox.metadata.as_ref())
+                        .map_or(0, |metadata| metadata.resource_version),
+                });
+            }
             if let Some(to) = to {
                 let capacity = self.capacity(to).await?;
                 if !capacity.has_room_for(route, self.max_instances_per_member()) {
@@ -1666,7 +1693,9 @@ impl SupervisorPool {
         match transition {
             Transition::Applied(Some(record)) => Ok(Reconciled::Changed(record)),
             Transition::Applied(None) => Ok(Reconciled::Removed),
-            Transition::Full | Transition::InstanceChanged => Ok(Reconciled::Unchanged),
+            Transition::Full | Transition::InstanceChanged | Transition::LifecycleFenced => {
+                Ok(Reconciled::Unchanged)
+            }
             Transition::OwnerChanged => self.reload(route).await,
         }
     }
@@ -2300,6 +2329,106 @@ impl SupervisorPool {
             .collect())
     }
 
+    /// Runtime addresses of live, non-leaving members on every replica.
+    pub(crate) async fn live_runtime_addresses(&self) -> Result<Vec<String>, String> {
+        let members = self
+            .live_members()
+            .await
+            .map_err(|error| format!("read supervisor pool membership: {error}"))?;
+        Ok(members
+            .into_iter()
+            .filter(|member| !member.leaving && !member.runtime_address.trim().is_empty())
+            .map(|member| member.runtime_address)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect())
+    }
+
+    /// Withdraw every instance of `sandbox_id` whose generation the sandbox
+    /// record no longer runs, and release its capacity now.
+    ///
+    /// The records are listed before the sandbox is read. A record for a
+    /// newer generation is only written after the sandbox names that
+    /// generation, so the later read always sees it running; no version
+    /// fence is needed.
+    pub(crate) async fn withdraw_ended(&self, sandbox_id: &str) -> Result<(), String> {
+        let records: Vec<_> = self
+            .all_assignments()
+            .await
+            .map_err(|error| format!("list supervisor pool instances: {error}"))?
+            .into_values()
+            .filter(|record| !record.payload.prepared && record.payload.sandbox_id == sandbox_id)
+            .collect();
+        if records.is_empty() {
+            return Ok(());
+        }
+        let sandbox = self
+            .store
+            .get_message::<Sandbox>(sandbox_id)
+            .await
+            .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+        for record in records {
+            if !generation_runs(sandbox.as_ref(), &record.payload.generation) {
+                self.withdraw_record(&record).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Withdraw the instance on `route`, if any, and release its capacity.
+    pub(crate) async fn withdraw_route(&self, route: &str) -> Result<(), String> {
+        match self
+            .assignment(route)
+            .await
+            .map_err(|error| format!("read supervisor pool instance: {error}"))?
+        {
+            Some(record) if !record.payload.prepared => self.withdraw_record(&record).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn withdraw_record(&self, record: &AssignmentRecord) -> Result<(), String> {
+        let route = &record.payload.route;
+        self.controller.unassign(route);
+        if let Err(error) = self.delete_assignment(record).await {
+            // Another replica may have withdrawn it first.
+            if self
+                .assignment(route)
+                .await
+                .map_err(|error| format!("read supervisor pool instance: {error}"))?
+                .is_some_and(|current| current.payload.writer == record.payload.writer)
+            {
+                return Err(error);
+            }
+        }
+        let owner = self
+            .owners()
+            .await
+            .map_err(|error| format!("read supervisor instance owners: {error}"))?
+            .remove(route);
+        if let Some(owner) = owner {
+            self.remove_owner(&owner)
+                .await
+                .map_err(|error| format!("remove supervisor instance owner: {error}"))?;
+        }
+        Ok(())
+    }
+
+    /// Serve `controller`'s placement without starting background tasks.
+    #[cfg(test)]
+    pub(crate) fn serve_placement(self: &Arc<Self>) {
+        self.controller
+            .install_placement(Arc::new(PoolPlacement(self.clone())));
+    }
+
+    pub(crate) fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    pub(crate) fn credentials(&self) -> &CredentialRuntime {
+        &self.credentials
+    }
+
     /// Remove the records of instances withdrawn on this replica.
     async fn remove_withdrawn(&self) {
         for route in self.controller.pool_withdrawals() {
@@ -2374,6 +2503,16 @@ impl SupervisorPool {
         if members.is_empty() {
             return Err("no shared supervisor replica is attached to the gateway".to_string());
         }
+        if !assignment.prepared {
+            let sandbox = self
+                .store
+                .get_message::<Sandbox>(&assignment.sandbox_id)
+                .await
+                .map_err(|error| format!("read sandbox lifecycle state: {error}"))?;
+            if !generation_runs(sandbox.as_ref(), &assignment.generation) {
+                return Err(GENERATION_ENDED.to_string());
+            }
+        }
         let ring = ring_of(&members);
         let pinned = request.member.as_deref();
         let max_instances = self.max_instances_per_member();
@@ -2417,6 +2556,7 @@ impl SupervisorPool {
         let admitting =
             (recording.record.payload.phase == RecordPhase::Admitting).then_some(&recording.record);
         let mut placed = None;
+        let mut lifecycle_fenced = false;
         for target in targets {
             let payload = OwnerPayload {
                 route: assignment.route.clone(),
@@ -2440,6 +2580,10 @@ impl SupervisorPool {
                     break;
                 }
                 Transition::Full => {}
+                Transition::LifecycleFenced => {
+                    lifecycle_fenced = true;
+                    break;
+                }
                 // Another launch of the generation admitted or recorded the
                 // owner first, or the record is gone.
                 Transition::OwnerChanged | Transition::InstanceChanged => {
@@ -2451,7 +2595,11 @@ impl SupervisorPool {
         let Some(record) = placed else {
             // Another launch of the generation may have admitted it meanwhile.
             let Some(record) = self.give_up_admission(&recording, assignment).await else {
-                return Err(no_room());
+                return Err(if lifecycle_fenced {
+                    GENERATION_ENDED.to_string()
+                } else {
+                    no_room()
+                });
             };
             self.placed(assignment, record, pinned);
             return Ok(());
@@ -3740,7 +3888,7 @@ impl InstancePlacement for PoolPlacement {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     mod app_registration_tests;
     mod reconnect_tests;
 
@@ -3756,19 +3904,19 @@ mod tests {
     /// The per-member cap of every fixture replica's pool.
     const MEMBER_CAP: usize = openshell_supervisor_control::DEFAULT_MAX_INSTANCES_PER_MEMBER;
 
-    pub(super) struct Fixture {
+    pub struct Fixture {
         store: Arc<Store>,
         authority: Arc<SandboxSessionJwtAuthority>,
         credentials: CredentialRuntime,
     }
 
     impl Fixture {
-        pub(super) async fn new() -> Self {
+        pub(crate) async fn new() -> Self {
             Self::with_store(crate::persistence::test_store().await)
         }
 
         /// A fixture over `store`, such as one connected to `PostgreSQL`.
-        pub(super) fn with_store(store: Store) -> Self {
+        pub(crate) fn with_store(store: Store) -> Self {
             let material = openshell_bootstrap::jwt::generate_jwt_key().expect("jwt key");
             let store = Arc::new(store);
             let config = crate::Config::new(None)
@@ -3792,8 +3940,16 @@ mod tests {
         }
 
         /// A gateway replica's pool over this store, with its own controller.
-        pub(super) fn replica(&self, replica_id: &str) -> Arc<SupervisorPool> {
-            let controller = SupervisorHostController::new();
+        pub(crate) fn replica(&self, replica_id: &str) -> Arc<SupervisorPool> {
+            self.replica_over(replica_id, SupervisorHostController::new())
+        }
+
+        /// A replica's pool over `controller`.
+        pub(crate) fn replica_over(
+            &self,
+            replica_id: &str,
+            controller: SupervisorHostController,
+        ) -> Arc<SupervisorPool> {
             let mut pool = SupervisorPool::new(
                 self.store.clone(),
                 controller,
@@ -3839,7 +3995,7 @@ mod tests {
             )
         }
 
-        pub(super) async fn sandbox(
+        pub(crate) async fn sandbox(
             &self,
             sandbox_id: &str,
             generation: &str,
@@ -3882,7 +4038,7 @@ mod tests {
             PersistedSandboxIdentity::read(&sandbox.metadata.unwrap().annotations).unwrap()
         }
 
-        pub(super) async fn set_phase(&self, sandbox_id: &str, phase: SandboxPhase) {
+        pub(crate) async fn set_phase(&self, sandbox_id: &str, phase: SandboxPhase) {
             self.store
                 .update_message_cas::<Sandbox, _>(sandbox_id, 0, |sandbox| {
                     sandbox.set_phase(phase as i32);
@@ -3931,7 +4087,7 @@ mod tests {
             assert!(launching.await.unwrap().is_err(), "{route} is refused");
         }
 
-        pub(super) async fn member(&self, member_id: &str, process_id: &str, leaving: bool) {
+        pub(crate) async fn member(&self, member_id: &str, process_id: &str, leaving: bool) {
             let pool = self.replica("membership-writer");
             pool.write_member(&ConnectedMember {
                 member_id: member_id.to_string(),
@@ -3961,6 +4117,11 @@ mod tests {
                 .delete(MEMBER_OBJECT_TYPE, &member_object_id(member_id))
                 .await
                 .unwrap();
+        }
+
+        /// Whether `route` has an owner record.
+        pub(crate) async fn has_owner(&self, route: &str) -> bool {
+            self.owner(route).await.is_some()
         }
 
         pub(super) async fn owner(&self, route: &str) -> Option<OwnerPayload> {
@@ -4130,6 +4291,34 @@ mod tests {
             auth_epoch: 1,
             member: None,
         }
+    }
+
+    #[tokio::test]
+    async fn a_generation_the_sandbox_no_longer_runs_is_never_admitted() {
+        let fixture = Fixture::new().await;
+        fixture.member("m1", "p1", false).await;
+        let pool = fixture.replica("gw-a");
+        for phase in [
+            SandboxPhase::Stopped,
+            SandboxPhase::Suspended,
+            SandboxPhase::Deleting,
+        ] {
+            fixture.sandbox("sandbox-a", "generation-1", phase).await;
+            let error = pool
+                .place_launch(launch("rt-ended-0001", "sandbox-a", "generation-1"))
+                .await
+                .expect_err("an ended generation must not be admitted");
+            assert_eq!(error, GENERATION_ENDED);
+        }
+        fixture
+            .sandbox("sandbox-a", "generation-2", SandboxPhase::Ready)
+            .await;
+        let error = pool
+            .place_launch(launch("rt-ended-0001", "sandbox-a", "generation-1"))
+            .await
+            .expect_err("a superseded generation must not be admitted");
+        assert_eq!(error, GENERATION_ENDED);
+        assert!(fixture.owner("rt-ended-0001").await.is_none());
     }
 
     #[tokio::test]
