@@ -37,7 +37,7 @@ gateway derives the sandbox identity,
 validates current authorization, resolves grant parameters, and obtains the
 final access token, which the resolver validates. No SPIRE client, SVID,
 intermediate token, or grant cache is used in the shared supervisor.
-`mise run e2e:kubernetes:shared-supervisor-spiffe` exercises the gateway's
+The `k3s-spire` e2e suites exercise the gateway's
 SPIFFE Broker API flow against a real server and agent. A process hosting
 several instances serves
 `/v1/denials` from a per-instance `SandboxInstanceDenialLog` instead of the shared
@@ -113,6 +113,8 @@ Later WebSocket frames do not reuse the handshake receipt. Terminal errors carry
 and policy-reload cancellation records the active request before dropping it.
 Idle connection closures have no HTTP receipt.
 The request span ends after its owned stages, not when response headers are logged.
+Credential stages finish with a `CredentialPreparation` built from what the
+rewriter reports it substituted.
 The `openshell.upstream.send` stage measures request writes and flush; response
 handling is measured separately. Handled middleware failures remain stage errors
 even when the local rejection response is delivered successfully. Receipt
