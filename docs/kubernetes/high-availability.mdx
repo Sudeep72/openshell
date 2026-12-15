@@ -68,11 +68,11 @@ gateway:
   affinity:
     podAntiAffinity:
       requiredDuringSchedulingIgnoredDuringExecution:
-      - labelSelector:
-          matchLabels:
-            app.kubernetes.io/name: openshell
-            app.kubernetes.io/instance: openshell
-        topologyKey: kubernetes.io/hostname
+        - labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: openshell
+              app.kubernetes.io/instance: openshell
+          topologyKey: kubernetes.io/hostname
   externalDbSecret: openshell-postgres
 ```
 
@@ -365,7 +365,7 @@ With autoscaling enabled, the chart stops setting `spec.replicas` and ignores
 `gateway.replicaCount`. Kubernetes computes CPU and memory utilization against the
 container request, so those targets need a matching `gateway.resources.requests`
 entry. A `gateway.resources.limits` entry also works, because Kubernetes copies a
-limit into an unset request. The chart rejects an `gateway.autoscaling.maxReplicas`
+limit into an unset request. The chart rejects a `gateway.autoscaling.maxReplicas`
 above `1` without `gateway.externalDbSecret`. Each scale-down hands the removed
 replica's supervisor sessions to the remaining replicas, so the default behavior removes at most one pod every two minutes
 after a five-minute stabilization window. Override it with

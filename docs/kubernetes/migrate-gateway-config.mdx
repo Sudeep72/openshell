@@ -49,7 +49,7 @@ at the top level. `gateway.image` and `sandbox.image` keep their existing paths.
 | --- | --- |
 | `replicaCount`, `workload`, `autoscaling` | Corresponding keys under `gateway` |
 | `nodeSelector`, `affinity`, `tolerations`, `priorityClassName`, `topologySpreadConstraints` | Corresponding keys under `gateway` |
-| `resources`, `probes`, `podLifecycle` | Corresponding keys under `gateway` |
+| `resources`, `probes`, `podLifecycle`, `storageClass` | Corresponding keys under `gateway` |
 | `podAnnotations`, `podLabels`, `podSecurityContext`, `securityContext` | Corresponding keys under `gateway` |
 | `serviceAccount`, `rbac`, `service`, `metrics`, `credentialDrivers` | Corresponding keys under `gateway` |
 | `server.extraEnv`, `server.extraVolumes`, `server.extraVolumeMounts` | Corresponding keys under `gateway` |
@@ -86,10 +86,10 @@ disables inheritance.
 `gateway.serviceAccount`, `supervisor.serviceAccount`, and `sandbox.serviceAccount`
 accept `create`, `name`, `labels`, and `annotations`. `create: false` selects an
 existing account; an empty name selects `default`. `create: true` generates a name
-when omitted. Supervisor accounts receive no gateway RBAC, and token automount
-defaults to `false`. Sandbox workloads always disable token automount and use a
-scoped projected bootstrap token; setting their automount override to `true` is
-rejected. In managed workspace mode, the driver provisions the named sandbox
+when omitted. Supervisor accounts receive no gateway RBAC. Supervisors and sandbox workloads
+always disable token automount and use scoped projected tokens; setting either
+automount override to `true` is rejected. The chart creates the supervisor
+account by default for both gateway and node topologies. In managed workspace mode, the driver provisions the named sandbox
 account in each workspace namespace; provision custom metadata there separately.
 With externally managed workspaces, provision the named account in each workspace
 namespace. `workspaceResources.enabled=false` disables Helm's sandbox account
@@ -105,7 +105,7 @@ Move the keys in that file using the mappings on this page, retaining unrelated
 overrides. Then replace the release's stored values:
 
 ```shell
-helm upgrade openshell oci://ghcr.io/nvidia/openshell/helm-chart \
+helm upgrade openshell oci://quay.io/ai-openshell/charts/openshell \
   --version <version> -n openshell --reset-values -f migrated-values.yaml
 ```
 
@@ -199,9 +199,9 @@ gatewayConfig:
 ```
 
 For Vault, set `openshell.gateway.credential_drivers: [vault]` and configure
-`openshell.credential_drivers.vault`; use `credentialDrivers.vault.caConfigMapName`
+`openshell.credential_drivers.vault`; use `gateway.credentialDrivers.vault.caConfigMapName`
 for a private Vault CA. For a proxy, use the Kubernetes-driver fields in
-`gatewayConfig`. TLS remains Secret-backed; set `server.disableTls: true` only for
+`gatewayConfig`. TLS remains Secret-backed; set `gateway.disableTls: true` only for
 trusted external termination. A null map field omits it; null array elements
 are invalid. Strings are serialized literally; Helm template expressions inside
 them are not evaluated.

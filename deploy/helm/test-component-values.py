@@ -323,7 +323,9 @@ class ComponentValues(unittest.TestCase):
     def test_existing_supervisor_identity_and_sandbox_boundary_preserved(self):
         docs = render(
             {
-                "supervisor": {"serviceAccount": {"name": "existing-supervisor"}},
+                "supervisor": {
+                    "serviceAccount": {"create": False, "name": "existing-supervisor"}
+                },
                 "gatewayConfig": {
                     "openshell.drivers.kubernetes": {"supervisor_topology": "gateway"}
                 },
@@ -344,6 +346,63 @@ class ComponentValues(unittest.TestCase):
             ),
         )
 
+    def test_shared_supervisor_identity_matches_the_component_account(self):
+        for topology, kind in [("gateway", "Deployment"), ("node", "DaemonSet")]:
+            with self.subTest(topology=topology):
+                docs = render(
+                    {
+                        "supervisor": {
+                            "serviceAccount": {
+                                "name": "supervisor-identity",
+                                "labels": {"app.kubernetes.io/component": "custom"},
+                            }
+                        },
+                        "gatewayConfig": {
+                            "openshell.drivers.kubernetes": {
+                                "supervisor_topology": topology
+                            }
+                        },
+                    }
+                )
+                pod = resource(docs, kind)["spec"]["template"]["spec"]
+                self.assertEqual(pod["serviceAccountName"], "supervisor-identity")
+                self.assertFalse(pod["automountServiceAccountToken"])
+                token = next(v for v in pod["volumes"] if v["name"] == "identity")
+                self.assertEqual(
+                    token["projected"]["sources"][0]["serviceAccountToken"]["audience"],
+                    "openshell-supervisor",
+                )
+                account = resource(docs, "ServiceAccount", "supervisor-identity")
+                self.assertFalse(account["automountServiceAccountToken"])
+                self.assertEqual(
+                    account["metadata"]["labels"]["app.kubernetes.io/component"],
+                    "supervisor",
+                )
+                shared = config(docs)["openshell"]["drivers"]["kubernetes"][
+                    "shared_supervisor"
+                ]
+                self.assertEqual(shared["service_account_name"], "supervisor-identity")
+                self.assertNotIn(
+                    "supervisor-identity",
+                    [
+                        s["name"]
+                        for d in docs
+                        if d["kind"] in ["RoleBinding", "ClusterRoleBinding"]
+                        for s in d["subjects"]
+                    ],
+                )
+        self.assertIn(
+            "must remain false",
+            render(
+                {
+                    "supervisor": {
+                        "serviceAccount": {"automountServiceAccountToken": True}
+                    }
+                },
+                succeeds=False,
+            ),
+        )
+
     def test_removal_boundary_and_retained_top_level_settings(self):
         with tempfile.TemporaryDirectory() as directory:
             chart = Path(directory) / "chart"
@@ -355,6 +414,7 @@ class ComponentValues(unittest.TestCase):
                 ({"nodeSelector": {}}, "gateway.nodeSelector"),
                 ({"server": {"logLevel": "debug"}}, "gatewayConfig"),
                 ({"sandboxRuntime": {}}, "sandbox.runtime"),
+                ({"storageClass": {}}, "gateway.storageClass"),
             ]:
                 with self.subTest(values=values):
                     error = render(values, chart, succeeds=False)

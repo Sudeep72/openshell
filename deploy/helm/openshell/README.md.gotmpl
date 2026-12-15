@@ -68,8 +68,8 @@ sandbox:
 The gateway and shared supervisor independently support affinity/anti-affinity,
 topology spread, priority class, scheduler selection, resources, pod metadata,
 security contexts, shutdown grace periods, and image pull secrets. Supervisor
-accounts receive no gateway RBAC and token automount remains disabled by default.
-Sandbox token automount is always disabled by the runtime.
+accounts receive no gateway RBAC. Supervisor and sandbox token automount is always
+disabled; both use scoped projected tokens.
 
 ## Certificate hook metadata
 

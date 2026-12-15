@@ -89,6 +89,9 @@ SPDX-License-Identifier: Apache-2.0 */}}
   {{- end -}}
 {{- end -}}
 {{- $_ := set . "Values" $effective -}}
+{{- if eq (dig "serviceAccount" "automountServiceAccountToken" false .Values.supervisor) true -}}
+  {{- fail "supervisor.serviceAccount.automountServiceAccountToken must remain false: supervisors use a scoped projected identity token" -}}
+{{- end -}}
 {{- if eq (dig "serviceAccount" "automountServiceAccountToken" false .Values.sandbox) true -}}
   {{- fail "sandbox.serviceAccount.automountServiceAccountToken must remain false: sandbox workloads use a scoped projected bootstrap token" -}}
 {{- end -}}

@@ -224,8 +224,10 @@ spec:
               protocol: TCP
           securityContext:
             {{- toYaml .Values.supervisor.securityContext | nindent 12 }}
+          {{- with .Values.supervisor.resources }}
           resources:
-            {{- toYaml .Values.supervisor.resources | nindent 12 }}
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           # Process health only: the health listener accepts and closes probe
           # connections. Each instance's readiness is reported to the gateway
           # over the supervisor's own connection to it.
