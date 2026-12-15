@@ -231,6 +231,10 @@ pub struct MultiplexService {
 }
 
 impl MultiplexService {
+    pub(crate) fn track_connection(&self) -> Arc<crate::supervisor_drain::RelayLease> {
+        self.state.gateway_connections.track()
+    }
+
     /// Create a new multiplex service.
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
@@ -275,7 +279,30 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let operator = if self.state.config.mtls_auth.operator_enabled {
+        self.serve_with_certificate_expiry(stream, peer_identity, certificate_sha256, None, source)
+            .await
+    }
+
+    /// TLS validity must come from the same verified leaf as the identity.
+    pub async fn serve_with_certificate_expiry<S>(
+        &self,
+        stream: S,
+        peer_identity: Option<Identity>,
+        certificate_sha256: Option<String>,
+        certificate_expires_at_ms: Option<i64>,
+        source: ConnectionSource,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let discovery = peer_identity
+            .as_ref()
+            .filter(|identity| crate::auth::discovery::is_certificate(identity))
+            .map(|_| crate::auth::principal::DiscoveryPrincipal {
+                certificate_sha256: certificate_sha256.clone().unwrap_or_default(),
+                expires_at_ms: certificate_expires_at_ms.unwrap_or(0),
+            });
+        let operator = if discovery.is_none() && self.state.config.mtls_auth.operator_enabled {
             peer_identity
                 .as_ref()
                 .filter(|identity| {
@@ -321,47 +348,65 @@ impl MultiplexService {
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
-        let discovery = ServiceDiscoveryServer::new(OpenShellService::new(self.state.clone()))
-            .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
-        let discovery = GatewayInterceptorGrpcService::new(
-            discovery,
+        let discovery_service =
+            ServiceDiscoveryServer::new(OpenShellService::new(self.state.clone()))
+                .max_decoding_message_size(MAX_GRPC_DECODE_SIZE);
+        let discovery_service = GatewayInterceptorGrpcService::new(
+            discovery_service,
             self.state.gateway_interceptors.clone(),
             Some(self.state.clone()),
         );
-        let authz_policy = self.state.config.oidc.as_ref().map(|oidc| AuthzPolicy {
-            admin_role: oidc.admin_role.clone(),
-            user_role: oidc.user_role.clone(),
-            scopes_enabled: !oidc.scopes_claim.is_empty(),
-        });
+        let authz_policy = self.state.config.oidc.as_ref().map(AuthzPolicy::from);
         let authenticator_chain = build_authenticator_chain(&self.state);
         let grpc_service = AuthGrpcRouter::with_peer_identity(
             GrpcRouter::new(openshell, reflection)
                 .with_sandbox_updates(sandbox_updates)
-                .with_discovery(discovery),
+                .with_discovery(discovery_service),
             authenticator_chain,
             authz_policy,
             self.state
                 .config
                 .mtls_auth
                 .enabled
-                .then_some(peer_identity)
+                .then_some(peer_identity.clone())
                 .flatten(),
             self.state.config.mtls_auth.enabled,
             self.state.config.auth.allow_unauthenticated_users,
         )
-        .with_peer_certificate(certificate_sha256)
+        .with_peer_certificate(certificate_sha256.clone())
         .with_operator(operator)
+        .with_discovery(
+            discovery,
+            self.state.config.auth.discovery_grants_file.clone(),
+        )
         .with_connection_source(source)
-        .with_logons(self.state.logons.clone());
+        .with_logons(self.state.logons.clone())
+        .with_captured_labels(
+            self.state
+                .config
+                .audit
+                .capture_sandbox_labels
+                .as_slice()
+                .into(),
+        );
         let mut grpc_service =
             GrpcRateLimitService::new(grpc_service, self.state.grpc_rate_limiter.clone());
         grpc_service.provider_token_limiter = self.state.provider_token_rate_limiter.clone();
-        let http_service = http_router(self.state.clone());
+        let http_service = http_router(self.state.clone()).layer(axum::Extension(
+            crate::auth::service_access::ServicePeer {
+                secure: self.state.config.tls.is_some(),
+                identity: peer_identity,
+                certificate_sha256,
+                certificate_expires_at_ms,
+                source: Some(source),
+            },
+        ));
 
         let grpc_service = request_id_middleware!(grpc_service);
         let http_service = request_id_middleware!(http_service);
 
-        let service = MultiplexedService::new(grpc_service, http_service);
+        let mut service = MultiplexedService::new(grpc_service, http_service);
+        service.state = Some(self.state.clone());
 
         let mut builder = Builder::new(TokioExecutor::new());
         // Server-side HTTP/2 keepalive: supervisors hold long-lived sessions, and without
@@ -380,9 +425,17 @@ impl MultiplexService {
             .keep_alive_interval(Some(Duration::from_secs(20)))
             .keep_alive_timeout(Duration::from_secs(10));
 
-        builder
-            .serve_connection_with_upgrades(TokioIo::new(stream), service)
-            .await?;
+        let _connection = self.track_connection();
+        let mut draining = self.state.gateway_connections.subscribe();
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => result?,
+            () = async { let _ = draining.wait_for(|draining| *draining).await; } => {
+                connection.as_mut().graceful_shutdown();
+                connection.await?;
+            }
+        }
 
         Ok(())
     }
@@ -395,16 +448,47 @@ impl MultiplexService {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let http_service = TowerToHyperService::new(request_id_middleware!(service_http_router(
-            self.state.clone()
-        )));
+        let http_service = TowerToHyperService::new(request_id_middleware!(
+            service_http_router(self.state.clone()).layer(axum::middleware::from_fn_with_state(
+                self.state.clone(),
+                shutdown_http_admission
+            ))
+        ));
 
-        Builder::new(TokioExecutor::new())
-            .serve_connection_with_upgrades(TokioIo::new(stream), http_service)
-            .await?;
+        let _connection = self.track_connection();
+        let mut draining = self.state.gateway_connections.subscribe();
+        let builder = Builder::new(TokioExecutor::new());
+        let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), http_service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => result?,
+            () = async { let _ = draining.wait_for(|draining| *draining).await; } => {
+                connection.as_mut().graceful_shutdown();
+                connection.await?;
+            }
+        }
 
         Ok(())
     }
+}
+
+async fn shutdown_http_admission(
+    axum::extract::State(state): axum::extract::State<Arc<ServerState>>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    if state
+        .gateway_shutting_down
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return (
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "gateway is shutting down",
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// Routes the private supervisor host service past the gateway interceptors
@@ -841,10 +925,21 @@ fn gateway_principal_fields(principal: &Principal) -> BTreeMap<String, String> {
             fields.insert("replica_id".to_string(), peer.replica_id.clone());
             fields.insert("pod_uid".to_string(), peer.pod_uid.clone());
         }
+        Principal::SupervisorRegistration(identity) => {
+            fields.insert("kind".into(), "supervisor_registration".into());
+            fields.insert("route".into(), identity.route.clone());
+        }
         Principal::Supervisor(supervisor) => {
             fields.insert("kind".to_string(), "supervisor".to_string());
             fields.insert("subject".to_string(), supervisor.identity.subject.clone());
             fields.insert("token_id".to_string(), supervisor.identity.token_id.clone());
+        }
+        Principal::Discovery(reader) => {
+            fields.insert("kind".to_string(), "discovery".to_string());
+            fields.insert(
+                "certificate_sha256".to_string(),
+                reader.certificate_sha256.clone(),
+            );
         }
         Principal::Anonymous => {
             fields.insert("kind".to_string(), "anonymous".to_string());
@@ -1148,7 +1243,7 @@ where
 ///
 /// When no bearer authenticators are configured, the chain is left as `None`.
 /// The router still requires an mTLS principal or the explicit development opt-in.
-fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> {
+pub fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> {
     let mut authenticators: Vec<Arc<dyn crate::auth::authenticator::Authenticator>> = Vec::new();
     if let Some(peer) = state.peer_authenticator.clone() {
         authenticators.push(peer);
@@ -1157,9 +1252,11 @@ fn build_authenticator_chain(state: &ServerState) -> Option<AuthenticatorChain> 
         authenticators.push(driver);
     }
     if let Some(authority) = state.sandbox_session_jwt_authority.clone() {
-        authenticators.push(Arc::new(
-            crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
-        ));
+        authenticators.push(state.supervisor_authenticator.clone().unwrap_or_else(|| {
+            Arc::new(
+                crate::auth::supervisor_token::SupervisorTokenAuthenticator::new(authority.clone()),
+            )
+        }));
         authenticators.push(Arc::new(
             crate::auth::sandbox_jwt::SandboxSessionJwtAuthenticator::new(
                 authority,
@@ -1200,8 +1297,11 @@ pub struct AuthGrpcRouter<S> {
     mtls_auth_enabled: bool,
     allow_unauthenticated_users: bool,
     operator: Option<OperatorPrincipal>,
+    discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+    discovery_grants_file: Option<std::path::PathBuf>,
     connection_source: Option<ConnectionSource>,
     logons: audit::Logons,
+    captured_labels: Arc<[String]>,
 }
 
 impl<S> AuthGrpcRouter<S> {
@@ -1231,9 +1331,22 @@ impl<S> AuthGrpcRouter<S> {
             mtls_auth_enabled,
             allow_unauthenticated_users,
             operator: None,
+            discovery: None,
+            discovery_grants_file: None,
             connection_source: None,
             logons: audit::Logons::default(),
+            captured_labels: Arc::default(),
         }
+    }
+
+    fn with_discovery(
+        mut self,
+        discovery: Option<crate::auth::principal::DiscoveryPrincipal>,
+        path: Option<std::path::PathBuf>,
+    ) -> Self {
+        self.discovery = discovery;
+        self.discovery_grants_file = path;
+        self
     }
 
     fn with_operator(mut self, operator: Option<OperatorPrincipal>) -> Self {
@@ -1258,9 +1371,15 @@ impl<S> AuthGrpcRouter<S> {
         self.logons = logons;
         self
     }
+
+    /// Record the sandbox labels with these keys in mutation records.
+    fn with_captured_labels(mut self, keys: Arc<[String]>) -> Self {
+        self.captured_labels = keys;
+        self
+    }
 }
 
-fn unauthenticated_dev_user_principal() -> Principal {
+pub fn unauthenticated_dev_user_principal() -> Principal {
     Principal::User(UserPrincipal {
         identity: Identity {
             subject: "unauthenticated-local-dev".to_string(),
@@ -1298,8 +1417,11 @@ where
         let mtls_auth_enabled = self.mtls_auth_enabled;
         let allow_unauthenticated_users = self.allow_unauthenticated_users;
         let operator = self.operator.clone();
+        let discovery = self.discovery.clone();
+        let discovery_grants_file = self.discovery_grants_file.clone();
         let connection_source = self.connection_source;
         let logons = self.logons.clone();
+        let captured_labels = self.captured_labels.clone();
         let peer_certificate_sha256 = self.peer_certificate_sha256.clone();
         let mut inner = self.inner.clone();
 
@@ -1317,7 +1439,32 @@ where
                 return inner.ready().await?.call(req).await;
             }
 
-            let principal = if let Some(operator) = operator {
+            let principal = if let Some(reader) = discovery {
+                if req.headers().contains_key(http::header::AUTHORIZATION)
+                    || !crate::auth::discovery::is_method(&path)
+                {
+                    audit::emit_authorization_denial_for(
+                        &path,
+                        &origin(req.headers()),
+                        &Principal::Discovery(reader),
+                        AuthzDenial::MethodNotPermitted,
+                    );
+                    return Ok(status_response(tonic::Status::permission_denied(
+                        "discovery certificates may call only discovery methods without bearer credentials",
+                    )));
+                }
+                if let Err(status) =
+                    crate::auth::discovery::grant(discovery_grants_file.as_deref(), &reader).await
+                {
+                    let principal = Principal::Discovery(reader);
+                    let status = audit::with_request(path.clone(), origin(req.headers()), async {
+                        crate::auth::discovery::audit_failure(&principal, status)
+                    })
+                    .await;
+                    return Ok(status_response(status));
+                }
+                Principal::Discovery(reader)
+            } else if let Some(operator) = operator {
                 if req.headers().contains_key(http::header::AUTHORIZATION) {
                     audit::emit_authentication_failure(
                         &path,
@@ -1409,6 +1556,9 @@ where
                 Some((denial, tonic::Status::permission_denied(message)))
             };
             let denial = match principal {
+                Principal::Discovery(_) if !crate::auth::discovery::is_method(&path) => {
+                    method_denied("discovery method required")
+                }
                 Principal::Operator(_)
                     if !crate::auth::method_authz::is_operator_callable(&path) =>
                 {
@@ -1436,15 +1586,22 @@ where
                         "supervisor tokens may call only the supervisor assignment stream",
                     )
                 }
+                Principal::SupervisorRegistration(_)
+                    if path != crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH =>
+                {
+                    method_denied("physical supervisors may only register for their own claim")
+                }
                 Principal::Anonymous => {
                     return Ok(status_response(tonic::Status::unauthenticated(
                         "anonymous callers may not call authenticated methods",
                     )));
                 }
-                Principal::Operator(_)
+                Principal::Discovery(_)
+                | Principal::Operator(_)
                 | Principal::Sandbox(_)
                 | Principal::Peer(_)
-                | Principal::Supervisor(_) => None,
+                | Principal::Supervisor(_)
+                | Principal::SupervisorRegistration(_) => None,
             };
             if let Some((denial, status)) = denial {
                 audit::emit_authorization_denial_for(&path, &origin, &principal, denial);
@@ -1465,7 +1622,7 @@ where
             }
             req.extensions_mut().insert(principal.clone());
             let call = inner.ready().await?.call(req);
-            audit::with_audited_request(path, origin, &principal, call).await
+            audit::with_audited_request(path, origin, &principal, captured_labels, call).await
         })
     }
 }
@@ -1475,13 +1632,18 @@ where
 pub struct MultiplexedService<G, H> {
     grpc: G,
     http: H,
+    state: Option<Arc<ServerState>>,
 }
 
 impl<G, H> MultiplexedService<G, H> {
     /// Create a new multiplexed service from gRPC and HTTP services.
     #[must_use]
     pub fn new(grpc: G, http: H) -> Self {
-        Self { grpc, http }
+        Self {
+            grpc,
+            http,
+            state: None,
+        }
     }
 }
 
@@ -1507,6 +1669,27 @@ where
             .headers()
             .get("content-type")
             .is_some_and(|v| v.as_bytes().starts_with(b"application/grpc"));
+
+        // A reverse stream only claims a relay admitted before shutdown. Fresh
+        // client and peer work must not enter through an existing connection.
+        if self.state.as_ref().is_some_and(|state| {
+            state
+                .gateway_shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+        }) && !(is_grpc && req.uri().path() == "/openshell.v1.OpenShell/RelayStream")
+        {
+            return Box::pin(async move {
+                let response = if is_grpc {
+                    tonic::Status::unavailable("gateway is shutting down").into_http()
+                } else {
+                    Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(tonic::body::Body::empty())
+                        .expect("valid shutdown response")
+                };
+                Ok(response.map(|body| BoxBody(body.map_err(Into::into).boxed_unsync())))
+            });
+        }
 
         if is_grpc {
             let method = grpc_method_from_path(req.uri().path());
@@ -1662,6 +1845,17 @@ where
     })
 }
 
+/// Validity metadata parsed from the TLS-verified leaf certificate. X.509
+/// decoding is dependency-owned parsing; verification remains in the TLS backend.
+pub fn extract_peer_certificate_expiry<S>(
+    stream: &tokio_rustls::server::TlsStream<S>,
+) -> Option<i64> {
+    use x509_parser::prelude::*;
+    let leaf = stream.get_ref().1.peer_certificates()?.first()?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref()).ok()?;
+    cert.validity().not_after.timestamp().checked_mul(1000)
+}
+
 /// Fingerprint of the leaf certificate verified during the TLS handshake.
 pub fn extract_peer_certificate_sha256<S>(
     stream: &tokio_rustls::server::TlsStream<S>,
@@ -1723,7 +1917,8 @@ mod tests {
     use tower::Service;
 
     #[derive(Clone)]
-    struct PostCommitTestInterceptor;
+    struct PostCommitTestInterceptor(&'static str);
+    const CREATE_SANDBOX_RPC: &str = "openshell.v1.OpenShell/CreateSandbox";
 
     #[tonic::async_trait]
     impl GatewayInterceptor for PostCommitTestInterceptor {
@@ -1737,7 +1932,7 @@ mod tests {
                 bindings: vec![InterceptorBinding {
                     id: "audit-create-sandbox".to_string(),
                     selector: Some(InterceptorSelector {
-                        rpc: "openshell.v1.OpenShell/CreateSandbox".to_string(),
+                        rpc: self.0.to_string(),
                         service: String::new(),
                         method: String::new(),
                     }),
@@ -1781,13 +1976,16 @@ mod tests {
         Bytes::from(frame)
     }
 
-    async fn post_commit_test_runtime() -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>)
-    {
+    async fn post_commit_test_runtime(
+        rpc: &'static str,
+    ) -> (GatewayInterceptorRuntime, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let task = tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor))
+                .add_service(GatewayInterceptorServer::new(PostCommitTestInterceptor(
+                    rpc,
+                )))
                 .serve_with_incoming(TcpListenerStream::new(listener))
                 .await
                 .unwrap();
@@ -1801,6 +1999,66 @@ mod tests {
         .unwrap()
         .unwrap();
         (runtime, task)
+    }
+
+    #[tokio::test]
+    async fn direct_ssh_preserves_ssh_session_interceptor_bindings() {
+        use openshell_core::forward::DIRECT_SSH_HEADER;
+        use openshell_core::proto::{
+            GetSandboxRequest, Sandbox, SandboxPhase, TcpForwardFrame, TcpForwardInit,
+            datamodel::v1::ObjectMeta, open_shell_client::OpenShellClient, tcp_forward_frame,
+            tcp_forward_init, workspace_selector,
+        };
+        for rpc in [
+            "openshell.v1.OpenShell/CreateSshSession",
+            "openshell.v1.OpenShell/RevokeSshSession",
+            CREATE_SANDBOX_RPC,
+        ] {
+            let (runtime, task) = post_commit_test_runtime(rpc).await;
+            let mut state = crate::grpc::test_support::test_server_state().await;
+            Arc::get_mut(&mut state).unwrap().gateway_interceptors = Some(runtime);
+            let mut sandbox = Sandbox {
+                metadata: Some(ObjectMeta {
+                    id: "sb-1".into(),
+                    name: "agent".into(),
+                    workspace: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sandbox.set_phase(SandboxPhase::Ready as i32);
+            state.store.put_message(&sandbox).await.unwrap();
+            let mut client = OpenShellClient::new(OpenShellServer::with_interceptor(
+                OpenShellService::new(state),
+                crate::test_support::authenticate_as_dev_user,
+            ));
+            let lookup = GetSandboxRequest {
+                name: "agent".into(),
+                workspace_scope: Some(workspace_selector("default")),
+            };
+            let response = client.get_sandbox(lookup).await.unwrap();
+            assert_eq!(
+                response.metadata().contains_key(DIRECT_SSH_HEADER),
+                rpc == CREATE_SANDBOX_RPC,
+                "{rpc}"
+            );
+            if rpc != CREATE_SANDBOX_RPC {
+                let frame = TcpForwardFrame {
+                    payload: Some(tcp_forward_frame::Payload::Init(TcpForwardInit {
+                        workspace: "default".into(),
+                        sandbox: "agent".into(),
+                        target: Some(tcp_forward_init::Target::DirectSshSandboxId("sb-1".into())),
+                        ..Default::default()
+                    })),
+                };
+                let denied = client
+                    .forward_tcp(tokio_stream::iter([frame]))
+                    .await
+                    .unwrap_err();
+                assert_eq!(denied.code(), tonic::Code::PermissionDenied, "{rpc}");
+            }
+            task.abort();
+        }
     }
 
     #[test]
@@ -2002,7 +2260,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_commit_decode_failure_preserves_committed_response() {
-        let (runtime, interceptor_task) = post_commit_test_runtime().await;
+        let (runtime, interceptor_task) = post_commit_test_runtime(CREATE_SANDBOX_RPC).await;
         let committed = Arc::new(AtomicUsize::new(0));
         let committed_for_service = committed.clone();
         let committed_body = Bytes::from_static(b"malformed committed gRPC response");
@@ -2050,7 +2308,7 @@ mod tests {
             &self,
             request: tonic::Request<DescribeRequest>,
         ) -> Result<tonic::Response<InterceptorManifest>, tonic::Status> {
-            let mut manifest = PostCommitTestInterceptor
+            let mut manifest = PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .describe(request)
                 .await?
                 .into_inner();
@@ -2108,7 +2366,7 @@ mod tests {
             &self,
             request: tonic::Request<ProviderProfileSnapshotRequest>,
         ) -> Result<tonic::Response<ProviderProfileSnapshot>, tonic::Status> {
-            PostCommitTestInterceptor
+            PostCommitTestInterceptor(CREATE_SANDBOX_RPC)
                 .snapshot_provider_profiles(request)
                 .await
         }
@@ -3558,6 +3816,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_rejects_new_work_on_an_existing_http2_connection() {
+        use openshell_core::proto::{
+            CreateSandboxRequest, GetGatewayInfoRequest, RelayFrame, RelayInit,
+            open_shell_client::OpenShellClient, relay_frame,
+        };
+        let mut state = crate::grpc::test_support::test_server_state().await;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .auth
+            .allow_unauthenticated_users = true;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let service = MultiplexService::new(state.clone());
+        let server = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            service
+                .serve(stream, ConnectionSource::Peer(peer))
+                .await
+                .unwrap();
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut client = OpenShellClient::new(channel);
+        client
+            .get_gateway_info(GetGatewayInfoRequest::default())
+            .await
+            .unwrap();
+        // Keep the connection alive through control cleanup, as an active relay would.
+        state.gateway_shutting_down.store(true, Ordering::Release);
+        state.supervisor_sessions.close_admission();
+        state
+            .supervisor_sessions
+            .shutdown(Duration::from_secs(1))
+            .await
+            .unwrap();
+        let status = client
+            .create_sandbox(CreateSandboxRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "gateway is shutting down");
+        // Reverse handshakes must still reach authentication and relay lookup.
+        let status = client
+            .relay_stream(tokio_stream::iter([RelayFrame {
+                payload: Some(relay_frame::Payload::Init(RelayInit {
+                    channel_id: "expired-channel".into(),
+                })),
+            }]))
+            .await
+            .unwrap_err();
+        assert_ne!(status.code(), tonic::Code::Unavailable);
+        assert!(
+            state
+                .gateway_connections
+                .drain(Duration::from_secs(1))
+                .await
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn served_connection_reports_its_peer_and_generated_request_id() {
         use openshell_core::proto::{ListSandboxesRequest, open_shell_client::OpenShellClient};
         use openshell_ocsf::test_support::OcsfCapture;
@@ -3792,6 +4115,33 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn physical_supervisors_reach_only_deferred_registration() {
+            let registration = crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH;
+            for path in crate::auth::method_authz::all_paths() {
+                let (recorder, seen) = PrincipalRecorder::new();
+                let principal = Principal::SupervisorRegistration(
+                    openshell_core::proto::compute::v1::SupervisorRegistrationIdentity::default(),
+                );
+                let chain = AuthenticatorChain::new(vec![Arc::new(MockAuthenticator::returning(
+                    Ok(Authentication::Accepted(principal)),
+                ))]);
+                let response = AuthGrpcRouter::new(recorder, Some(chain), None)
+                    .call(empty_request(path))
+                    .await
+                    .unwrap();
+                if path == registration {
+                    assert!(grpc_status(&response).is_none());
+                    assert!(matches!(
+                        *seen.lock().unwrap(),
+                        Some(Principal::SupervisorRegistration(_))
+                    ));
+                } else if !crate::auth::method_authz::is_unauthenticated(path) {
+                    assert_eq!(grpc_status(&response).as_deref(), Some("7"), "{path}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn supervisor_tokens_reach_only_the_assignment_stream() {
             let attach = "/openshell.supervisor.host.v1.SupervisorHost/Attach";
             let supervisor = Principal::Supervisor(crate::auth::principal::SupervisorPrincipal {
@@ -3799,6 +4149,7 @@ mod tests {
                     subject: "openshell-supervisor:test".to_string(),
                     token_id: "token".to_string(),
                     expires_at: i64::MAX,
+                    node: None,
                 },
             });
             let supervisor_chain = || {
@@ -3808,6 +4159,7 @@ mod tests {
             };
             for (method, permitted) in [
                 (attach, true),
+                (crate::auth::compute_driver::REGISTER_SUPERVISOR_PATH, false),
                 ("/openshell.v1.OpenShell/ListSandboxes", false),
                 ("/openshell.v1.OpenShell/ConnectSupervisor", false),
                 ("/openshell.v1.OpenShell/GetSandboxConfig", false),

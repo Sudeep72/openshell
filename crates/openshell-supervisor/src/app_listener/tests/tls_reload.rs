@@ -138,6 +138,7 @@ async fn projected_tls_rotation_rejects_invalid_pairs_and_preserves_active_strea
         domain: "svc.openshell.internal".into(),
         certificate: directory.path().join(CERT_FILE),
         key: directory.path().join(KEY_FILE),
+        limits: Arc::default(),
     };
     let mut roots = rustls::RootCertStore::empty();
     roots.add(root.der().clone()).unwrap();
@@ -233,7 +234,6 @@ async fn projected_tls_rotation_rejects_invalid_pairs_and_preserves_active_strea
             leaf(&connect(&fixture, fixture.tls.clone()).await),
             original.der()
         );
-        fixture.routes.renew();
     }
 
     let previous_events = capture.events().len();
