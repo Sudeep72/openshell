@@ -37,9 +37,7 @@ async fn expect_clean_workload(sandbox: &testkit::Sandbox, when: &str) -> testki
 /// A new sandbox and a restarted one both run without runtime configuration
 /// files or Join credentials in the workload, and keep the user's environment.
 #[testkit::test]
-async fn runtime_join_leaves_no_configuration_in_the_workload(
-    cx: &mut Context,
-) -> testkit::Result {
+async fn runtime_join_leaves_no_configuration_in_the_workload(cx: &mut Context) -> testkit::Result {
     let sandbox = cx
         .sandbox("jn")
         .command(["sleep", "infinity"])
