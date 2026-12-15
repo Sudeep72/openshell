@@ -18,7 +18,10 @@ async fn export_starts_after_install_once_and_keeps_the_parent_trace() {
     let collector = OtlpTestServer::start().await;
     let tracing = openshell_otel::install_deferred_driver_tracing(TRACING, "info", false);
 
-    drop(tracing::info_span!("before-enable", otel.name = "before-enable").entered());
+    let request_span = |name| tracing::info_span!("driver-request", otel.name = name);
+    drop(request_span("before-enable").entered());
+    let across_enable = request_span("across-enable");
+    assert!(!across_enable.is_disabled());
 
     let config = DeferredExportConfig {
         endpoint: collector.endpoint(),
@@ -31,13 +34,19 @@ async fn export_starts_after_install_once_and_keeps_the_parent_trace() {
         service_version: "1.2.3",
         headers: "",
     };
+    let invalid_config = DeferredExportConfig {
+        endpoint: "invalid",
+        ..config
+    };
+    assert!(tracing.enable_export(invalid_config).is_err());
     tracing.enable_export(config).expect("export enables");
+    drop(across_enable);
     tracing
-        .enable_export(config)
-        .expect("second call is a no-op");
+        .enable_export(invalid_config)
+        .expect("later calls are no-ops");
 
-    // A span for a gateway request: its parent is the gateway's span.
-    let span = tracing::info_span!("after-enable", otel.name = "after-enable");
+    // Reuse the startup callsite and attach the gateway's parent context.
+    let span = request_span("after-enable");
     openshell_otel::set_parent_from_trace_context(&span, Some(TRACEPARENT), None);
     drop(span.entered());
 
