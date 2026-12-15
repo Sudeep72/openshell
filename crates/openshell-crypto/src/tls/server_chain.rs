@@ -138,6 +138,7 @@ mod tests {
 
     #[test]
     fn leaf_only_reload_requires_valid_tls_server_leaf() {
+        crate::tls::init_test_crypto();
         let key = pki::generate_keypair().unwrap();
         let mut params = CertificateParams::new(vec!["app.example.com".into()]).unwrap();
         let unrestricted = pki::self_signed(params.clone(), &key).unwrap();
