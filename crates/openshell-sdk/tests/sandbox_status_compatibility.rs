@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Compile-time source-compatibility fixture for the v0.1.5 public status shape.
+//! Exhaustive raw status fixture for the next minor API used by App Sandbox.
 
 use openshell_sdk::raw::proto::SandboxStatus;
 
@@ -26,6 +26,8 @@ fn baseline_exhaustive_sandbox_status_literal_still_compiles() {
         next_restart_time: None,
         main_process_started_time: None,
         last_token_grant_failure: None,
+        launch_policy: None,
+        ingress_admission: None,
     };
     assert_eq!(status, SandboxStatus::default());
 }

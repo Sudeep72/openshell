@@ -255,14 +255,16 @@ mod tests {
     // control protocols without changing durable schemas or discovery fields.
     // The unused legacy lease message and envelope field are deprecated.
     // Peer discovery notifications now carry an explicit workspace selector.
+    // App Sandbox adds opt-in sampled budgets, launch policy and ingress
+    // admission while keeping prior stored field numbers.
     const PUBLIC_RPC_SCHEMA_SHA256: &str =
-        "96fb6db1940940014421958e0936f496a0ff118b0c7e7a2af1283b6ec7479806";
+        "37721bbc59274c410e6f903c089fe0bd6d1254bf1fe12e290f9d1e1fd97d92f7";
     // The storage.v2 refresh root adds retired handles and the first mint's
     // provider revision. All fields from the prior root retain their wire tags.
     const DURABLE_SCHEMA_SHA256: &str =
-        "124aabb3b06bda5a35d247d0d052a6ff9204eda6affb281e19cd2548ff2cdf63";
+        "b462c262db356922a8652e9bdf7c7d9bca3da06f1d8ad2d1cee8b860bf00026b";
     const PUBLIC_DURABLE_OVERLAP_SHA256: &str =
-        "d0eead2cd403f6f52ecd9b7df73ca7db15e84dd847e11bc9d50469970204e589";
+        "8f80afa08c33e83753ee20bd668a77a02d118dff35fffe286cec7b3dafb8eee0";
     // Encoded with the schema that omitted stable_placeholder. Keep these
     // bytes fixed so the current encoder cannot hide a compatibility change.
     const LEGACY_STATIC_PROFILE: &str = "0a240a116c65676163792d70726f66696c652d6964120d6c65676163792d737461746963280712510a0d6c65676163792d73746174696312184c6567616379207374617469632063726564656e7469616c2a260a076170695f6b65791a1153594e5448455449435f4150495f4b455920012a06626561726572";
@@ -824,9 +826,9 @@ mod tests {
                 overlap_hash.as_str(),
             ),
             (
-                (373, 32),
-                (104, 23),
-                (88, 23),
+                (378, 35),
+                (107, 24),
+                (91, 24),
                 PUBLIC_RPC_SCHEMA_SHA256,
                 DURABLE_SCHEMA_SHA256,
                 PUBLIC_DURABLE_OVERLAP_SHA256
@@ -904,9 +906,15 @@ mod tests {
         assert!(status.configuration_admission.is_none());
         assert_eq!(status.configuration_activated, None);
         assert!(status.provisioning.is_none());
+        assert!(status.ingress_admission.is_none());
         assert!(!crate::policy_store::permits_initial_static_policy_repair(
             &sandbox
         ));
+        let resources = openshell_core::proto::ResourceRequirements::decode(&[10, 0][..]).unwrap();
+        assert!(resources.gpu.is_some());
+        assert!(resources.sampled_budget.is_none());
+        let health = openshell_core::proto::HealthResponse::decode(&[8, 1][..]).unwrap();
+        assert!(!health.supports_sampled_resource_budget);
         assert_eq!(sandbox.encode_to_vec(), bytes);
     }
 

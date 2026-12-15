@@ -2097,6 +2097,7 @@ mod tests {
             &startup,
             &policy,
             &stable_provider_environment(1, Some("initial")),
+            None,
         )
         .expect("stable credentials prepare for admitted startup");
         assert!(prepared.requires_stable_placeholders());
@@ -2139,7 +2140,7 @@ mod tests {
             .workload_credential_handle
             .clear();
         startup.provider_env_revision = 2;
-        assert!(prepare_startup_configuration(&startup, &policy, &invalid).is_err());
+        assert!(prepare_startup_configuration(&startup, &policy, &invalid, None).is_err());
         let rejected = initial_provider_credentials(invalid, &readiness);
         assert!(rejected.snapshot().child_env.is_empty());
         assert!(rejected.resolver().is_none());
@@ -2241,6 +2242,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&settings)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             connector,
         );
@@ -2362,6 +2364,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&settings)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2409,6 +2412,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2509,6 +2513,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&settings)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2567,6 +2572,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2629,6 +2635,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2733,6 +2740,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2909,6 +2917,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -2980,6 +2989,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             middleware_connector,
         );
@@ -3057,6 +3067,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             connector,
         );
@@ -3124,6 +3135,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             connector,
         );
@@ -3201,6 +3213,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_v1.clone()),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             Some(1),
         )
@@ -3217,6 +3230,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(empty_loaded),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             Some(1),
         )
@@ -3228,6 +3242,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_v1.clone()),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             Some(1),
         )
@@ -3240,6 +3255,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_v2),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             Some(2),
         )
@@ -3266,6 +3282,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(loaded_revision),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3387,6 +3404,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3470,6 +3488,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3544,6 +3563,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3715,6 +3735,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3906,6 +3927,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -3945,6 +3967,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4000,6 +4023,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4052,6 +4076,7 @@ mod tests {
                         revision: has_last_valid
                             .then(|| LoadedPolicyRevision::from_snapshot(&initial)),
                         has_last_valid_policy: has_last_valid,
+                        written_at_startup: false,
                     },
                     default_middleware_connector(),
                 );
@@ -4176,6 +4201,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: None,
                 has_last_valid_policy: false,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4221,6 +4247,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4260,6 +4287,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4353,6 +4381,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4387,6 +4416,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );
@@ -4462,6 +4492,7 @@ mod tests {
             LoadedPolicyOrigin::Gateway {
                 revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
                 has_last_valid_policy: true,
+                written_at_startup: false,
             },
             default_middleware_connector(),
         );

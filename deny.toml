@@ -165,6 +165,7 @@ wrappers = [
     "lzma-rust2",
     "oauth2",
     "openshell-core",
+    "openshell-driver-appsandbox", # Native launch and executable integrity digests.
     "openshell-driver-kubernetes",
     "openshell-driver-kubernetes-secrets",
     "openshell-driver-vault",
