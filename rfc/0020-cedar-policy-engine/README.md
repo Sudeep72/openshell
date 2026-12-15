@@ -3,11 +3,11 @@ authors:
   - "@vishwa-raman"
 state: review
 links:
-  - https://github.com/NVIDIA/OpenShell/issues/4411
-  - https://github.com/NVIDIA/OpenShell/issues/4474
-  - https://github.com/NVIDIA/OpenShell/issues/4610
-  - https://github.com/NVIDIA/OpenShell/issues/6088
-  - https://github.com/NVIDIA/OpenShell/pull/4564
+  - https://github.com/ai-openshell/openshell/issues/4411
+  - https://github.com/ai-openshell/openshell/issues/4474
+  - https://github.com/ai-openshell/openshell/issues/4610
+  - https://github.com/ai-openshell/openshell/issues/6088
+  - https://github.com/ai-openshell/openshell/pull/4564
 ---
 
 # RFC 0020 - Cedar as an Alternate Sandbox Policy Language
@@ -48,7 +48,7 @@ A YAML sandbox policy is a document with a fixed structure: filesystem
 paths, process identity, and network rules that pair binaries with endpoints
 and attach request rules to each endpoint. The Rego evaluator
 (`sandbox-policy.rego`) gives that structure its meaning, and the
-[policy prover](https://github.com/NVIDIA/OpenShell/blob/main/docs/how-it-works/policies/prover.mdx)
+[policy prover](https://github.com/ai-openshell/openshell/blob/main/docs/how-it-works/policies/prover.mdx)
 gives it analysis: an SMT encoding of the YAML model that answers "does this
 candidate stay within this boundary" and "does this proposal add only safe
 access", with a counterexample request when either answer is no. That capability is
@@ -80,7 +80,10 @@ authors can express conditions the YAML structure never anticipated. The
 language is decidable by construction: no loops, recursion, or user-defined
 functions; every evaluation terminates; and its symbolic compiler reduces any
 policy set to SMT with an encoding proved sound and complete in Lean.
-Analysis therefore applies to whatever an author writes, not only to the
+The proof stops at a few operators the Lean development maps to SMT through
+a trusted code-generation pass instead. `like`, including the delimited form
+every host and path glob here uses, is one of them, so an analysis's glob
+matching is trusted rather than proved. Analysis therefore applies to whatever an author writes, not only to the
 shapes a hand-built model covers, and it applies to the policy that is
 enforced, because the compiler and the evaluator share one specified
 semantics. That is also why a Cedar sandbox enforces the Cedar text itself:
@@ -165,7 +168,10 @@ reads the sandbox's current revision and keeps its `landlock`, `process`,
 An API client keeps those fields the same way: it reads the typed stored
 policy from `GetSandboxPolicyStatus` (`revision.policy`), changes only
 `cedar_policy.source`, and sends that `SandboxPolicy` through the
-`UpdateConfig` RPC. The CLI's JSON view is not a substitute: it omits
+`UpdateConfig` RPC with `expected_resource_version` set to the sandbox's
+resource version it read, so a change made in between fails the update
+instead of being overwritten. The CLI does not send it yet
+([#6598](https://github.com/ai-openshell/openshell/issues/6598)). The CLI's JSON view is not a substitute: it omits
 `landlock`. Grants and denials are kept apart from the stored policy, so a
 replacement leaves them in place.
 
@@ -218,7 +224,15 @@ refuses its incremental edits and approvals while it is set, a gateway-wide
 Cedar policy leaves each sandbox's own layers editable. Before accepting a
 change, the gateway checks every Cedar sandbox's composed policy, and
 rejects the change, naming the sandboxes, if any would be invalid or would
-lose a filesystem grant.
+lose a filesystem grant. It also rejects a change that would make an
+endpoint inspected for a sandbox that can connect to it but has no
+`HttpRequest` permit for it, because every request there would then be
+denied. A gateway-wide `forbid` on `HttpRequest` is such a change wherever
+it names an endpoint that was not inspected, since naming an endpoint in a
+deciding `HttpRequest` policy makes it inspected. A guardrail on requests
+therefore comes with permits for the requests that remain allowed, such as
+`GET` beside a `forbid` on `POST`, in the gateway-wide policy or in each
+sandbox's. A denial avoids this by forbidding only the connection.
 
 **Grants and denials.** `UpdateConfig.merge_operations`, which carries
 incremental edits for YAML sandboxes, carries two operations for Cedar
@@ -243,7 +257,7 @@ operations.
 - `DenyNetworkRequests { host, port, binary_path? }` denies an endpoint. It
   compiles to one `forbid` on the connection, `NetworkConnect`, and
   overrides every grant that would allow it: the sandbox's own, a grant, a
-  host glob, a provider's, and the gateway-wide policy's. Open connections to
+  host glob, and the gateway-wide policy's. Open connections to
   the endpoint close when the denial takes effect, as they do for any Cedar
   policy change. A denial never names the endpoint in an `HttpRequest`
   policy, because naming an endpoint there makes it inspected: a denial must
@@ -343,25 +357,32 @@ enough where a ceiling limits requests: a `NetworkConnect`-only grant fits
 inside a ceiling that permits the connection and only `GET` requests, yet
 on an endpoint nothing inspects it gives an uninspected connection. So
 where a ceiling's `HttpRequest` policies name an endpoint, a grant falls
-inside the ceiling only if the endpoint stays inspected once the grant is
-added. It compiles each ceiling
+inside the ceiling only if, once the grant is added, the endpoint stays
+inspected and enforced on every path the grant reaches. Inspection alone is
+not enough: an audit path forwards the requests it denies, so a
+`NetworkConnect` grant on an endpoint whose only `HttpRequest` permit is in
+audit mode would let through a `POST` the ceiling does not permit. The
+gateway compiles each ceiling
 once per version, caches answers by ceiling and permit, and decides common
 shapes, such as an exact endpoint a ceiling names, without the solver. A
 check that is busy, times out, or has no solver sends the proposal to a
 human; it never blocks delivery or enforcement.
 
 An automatic approval is bound to the inputs it checked: the version of each
-ceiling, the schema, the permit, and the solver for containment, and the
-sandbox's policy revision for the inspection condition, which reads the
-composed policy. It records them, and cached containment answers are keyed
-by the first four. The grant commits only if those ceiling versions and
-that revision are still current, in the same transaction as the revision it
+ceiling, the schema, the permit, and the solver for containment, and, for
+the inspection condition, which reads the composed policy, the sandbox's
+policy revision and the gateway-wide revision, since a gateway-wide change
+writes only the latter. It records them, and cached containment answers are
+keyed by the first four. The grant commits only if those ceiling versions
+and both revisions are still current, in the same transaction as the revision it
 writes; otherwise the gateway checks again or sends the proposal to a
 human.
 
 Lowering a ceiling can leave existing grants outside it. By default the
 gateway flags them for review; a ceiling can instead ask for them to be
-removed automatically. A denial cannot stand in for them: it forbids a
+removed automatically. Automatic removal follows the removal rules below and
+flags each grant it cannot remove: one whose removal counts as widening, and
+one holding a filesystem permit while the sandbox runs. A denial cannot stand in for them: it forbids a
 whole connection, so it would also cut access the ceiling still allows,
 such as `GET` on an endpoint whose `POST` the ceiling dropped, and it has
 no filesystem form.
@@ -381,10 +402,12 @@ and undoing it removes the grant.
   to the gateway-wide policy or a ceiling.
 - A change that only narrows access can be approved automatically: a
   denial, or the removal of a grant that leaves every endpoint the sandbox
-  can still connect to inspected as before.
+  can still connect to inspected and enforced as before.
 - Removing a grant that holds the last deciding `HttpRequest` policy on an
   endpoint a `NetworkConnect` permit still allows turns off inspection
-  there, so the endpoint's requests are no longer decided. It counts as
+  there, so the endpoint's requests are no longer decided. Removing the
+  enforced grant that made an audit-only path enforced puts the path back
+  in audit mode, so its denied requests are forwarded. Both count as
   widening.
 - A grant is approved automatically when `proposal_approval_mode` is
   `auto` and it falls inside every ceiling that applies, and otherwise by an
@@ -403,8 +426,8 @@ and undoing it removes the grant.
 A YAML `network_policies` rule bundles three decisions into one object: the
 binaries that may connect, the endpoints they may connect to, and the request
 rules applied once a connection is inspected. Cedar separates them into
-statements on three actions, all in the `Sandbox` namespace with a
-`Sandbox::Process` principal:
+statements on two of its four actions, all in the `Sandbox` namespace with
+a `Sandbox::Process` principal:
 
 | YAML | Cedar action | Resource | Decided |
 |---|---|---|---|
@@ -608,7 +631,9 @@ per action.
 
 `protocol: rest` and `enforcement: enforce` are the defaults, so no
 annotation is needed. The `read-only` preset is spelled out: Cedar has no
-presets, and a `GET` condition does not also allow `HEAD` as it does in YAML.
+presets, and a `GET` condition does not also match `HEAD` as it does in
+YAML. That holds for a `forbid` too: a YAML deny rule on `GET` also denies
+`HEAD`, so its `forbid` must list `HEAD` as well.
 `context.method` is always uppercase. The binary condition is repeated
 because YAML applies the rule's binaries to its request rules too.
 
@@ -802,10 +827,21 @@ permit (
 )
 when {
     context.path == "/graphql"
-    && (context.graphql_operation_type == "query"
-        || (context.graphql_operation_type == "mutation"
-            && context.graphql_fields.containsAny(["createIssue"])
-            && ["createIssue"].containsAll(context.graphql_fields)))
+    && context.graphql_operation_type == "query"
+};
+
+@path("/graphql")
+@protocol("graphql")
+permit (
+    principal is Sandbox::Process,
+    action == Sandbox::Action::"HttpRequest",
+    resource == Sandbox::NetworkEndpoint::"api.github.com:443"
+)
+when {
+    context.path == "/graphql"
+    && context.graphql_operation_type == "mutation"
+    && context.graphql_fields.containsAny(["createIssue"])
+    && ["createIssue"].containsAll(context.graphql_fields)
 };
 
 @path("/graphql")
@@ -822,8 +858,9 @@ when {
 };
 ```
 
-A YAML allow rule requires every top-level field to match, so the permit uses
-`containsAll` over the request's fields (and `containsAny` to reject an empty
+Each YAML allow rule becomes its own permit, following rule of thumb 2. A
+YAML allow rule requires every top-level field to match, so the mutation
+permit uses `containsAll` over the request's fields (and `containsAny` to reject an empty
 set); a deny rule fires on one matching field, so the forbid uses `contains`.
 Each operation in a request is evaluated separately and one denial denies the
 request. Field globs (`fields: ["create*"]`) have no Cedar form; exact names
@@ -967,7 +1004,8 @@ so it cannot yet set middleware, endpoint settings, or `process` for a Cedar
 sandbox; CLI configuration for them is planned separately.
 
 The `endpoint_settings` field carries `tls: skip`,
-`allow_encoded_slash`, JSON-RPC and MCP body limits, `mcp.versions` and
+`allow_encoded_slash`, the JSON-RPC and GraphQL body limits
+(`json_rpc_max_body_bytes`, `graphql_max_body_bytes`), `mcp.versions` and
 `mcp.strict_tool_names`, and the GraphQL persisted-query registry. Each entry
 selects endpoints with the YAML fields (`host`, `port` or `ports`, optional
 `path`) and may set only configuration fields; access fields (`rules`,
@@ -994,7 +1032,7 @@ time, never silently relaxed:
   covered by `context.binary_globs`).
 - `**` touching other characters in a glob, which YAML reads as `*`; write
   `*`, or `**` as a whole segment.
-- `GET` implying `HEAD`; list `HEAD`.
+- `GET` implying `HEAD`, in allow rules and in deny rules; list `HEAD`.
 - `tls: skip` on an endpoint the policy inspects; Cedar rejects the setting when the policy is submitted.
 - Implicit MCP receive streams and response frames; permit them.
 - A generic `WEBSOCKET_TEXT` permit on a GraphQL-over-WebSocket path; YAML
@@ -1018,8 +1056,9 @@ crate depends on it.
 
 The suite ports the YAML policy-decision unit tests from supervisor
 networking under their original names. Of 260 such tests, 258 have a Cedar
-equivalent; the remaining two need a Cedar language change (a binary glob
-matched against ancestors) or test data the YAML loader rejects.
+equivalent. Of the remaining two, one matches a binary glob against
+ancestors, which `context.binary_globs` now expresses but the suite has not
+ported, and the other needs test data the YAML loader rejects.
 `src/conformance/expected.json` records 1,276 expected outcomes across 225
 scenarios: one outcome where both formats must agree, or a YAML and a Cedar
 outcome for a recorded difference. Each engine is checked against its own
@@ -1030,7 +1069,11 @@ unless the case allows it, and where Cedar rejects a policy shape at load the
 suite asserts the rejection.
 
 The seven recorded differences are deliberate, and Cedar is the stricter
-side in each: `HEAD` under a `GET` rule (list `HEAD`); MCP revisions carried
+side in each. `HEAD` goes the other way in a deny rule: a YAML deny rule on
+`GET` also denies `HEAD`, and a `forbid` on `GET` does not, so a translated
+`forbid` must list `HEAD`; the suite has no case for that direction yet
+([#6599](https://github.com/ai-openshell/openshell/issues/6599)). The seven
+are: `HEAD` under a `GET` rule (list `HEAD`); MCP revisions carried
 in endpoint settings rather than the policy; more than 4,096 query value
 combinations; two private-address cases that YAML admits through
 first-matching-endpoint order or through provider rules granting access,
@@ -1077,6 +1120,10 @@ policy the analysis tools read is the policy that runs.
 `SandboxPolicy.cedar_policy`, a `CedarPolicy` message, carries the text. The
 message being present, even with empty text, is what makes a sandbox a Cedar
 sandbox, so an empty Cedar policy cannot be read as an empty YAML one.
+One evaluation rule differs from Cedar's: when any policy raises an
+evaluation error, Cedar skips that policy, while OpenShell fails the
+request, so an error can never drop a `forbid`. Authors used to Cedar's
+behavior should expect a denial instead.
 
 **One engine per sandbox, chosen once.** Supervisor networking depends only
 on the contracts in `openshell-policy-runtime-interface`. Every network
@@ -1106,7 +1153,8 @@ applied by other components that read the policy once. `CedarEngine` derives
 those artifacts by analyzing the policy text at load, and rejects any policy
 whose meaning the artifacts could not reproduce: a conditional file permit, a
 `destination_ip` test in a form whose ranges cannot be read, an `HttpRequest`
-policy with no endpoint in its scope. The alternative, loading the policy and
+policy that names no endpoint, in its scope or with a host glob in its
+condition. The alternative, loading the policy and
 enforcing an approximation, would make the analyzed policy and the enforced
 behavior differ, which is the problem this RFC exists to remove. The analysis
 itself is bounded by its input: host selectors are limited to a DNS name's
@@ -1147,8 +1195,8 @@ matched globs itself and passed booleans into Cedar, but then those
 conditions would be opaque to Cedar's analysis. Delimited `like` was instead
 added to Cedar by the Cedar team, with parser, validator, evaluator,
 symbolic-compiler, and Lean specification support, in `ai-openshell/cedar`,
-  and is proposed upstream as cedar-policy/rfcs#115. OpenShell depends on its
-  own Cedar by design, so this is not a schedule dependency on upstream.
+and is proposed upstream as cedar-policy/rfcs#115. OpenShell depends on its
+own Cedar by design, so this is not a schedule dependency on upstream.
 
 **Additive storage.** The three new `SandboxPolicy` fields
 (`cedar_policy`, `provider_credential_rules`, `endpoint_settings`) are
@@ -1223,14 +1271,15 @@ the tunnels.
 ## Implementation plan
 
 Cedar is implemented in development builds. Work is tracked in
-[#4474](https://github.com/NVIDIA/OpenShell/issues/4474) and, for composition,
-[#6088](https://github.com/NVIDIA/OpenShell/issues/6088).
+[#4474](https://github.com/ai-openshell/openshell/issues/4474) and, for composition,
+[#6088](https://github.com/ai-openshell/openshell/issues/6088).
 
 | Capability | Status |
 |---|---|
 | Cedar policies on sandboxes: schema, engine, runtime contracts, gateway and supervisor integration, `endpoint_settings`, credentials-only providers, the parity suite, and `e2e/cedar` | Implemented |
 | `openshell policy set` keeping the fields set through the API | Implemented |
 | Gateway-wide Cedar policies, with their forbids enforced as guardrails on every path | In progress |
+| Rejecting a gateway-wide change that newly inspects an endpoint a sandbox connects to without an `HttpRequest` permit for it | Planned |
 | Denials (`DenyNetworkRequests`) | In progress |
 | Symbolic analysis and the cvc5 build in the gateway image | In progress |
 | Grants (`AddCedarPermits`) | Planned |
@@ -1256,8 +1305,8 @@ Cedar ships as an opt-in, development-only feature:
 - One `experimental` feature bundle gates Cedar; there is no Cedar-specific
   feature. `openshell-gateway`, `openshell-server`, `openshell-supervisor`,
   `openshell-supervisor-network`, and `openshell-policy` declare the bundle
-  and forward it. The CLI, TUI, SDKs, compute drivers, providers, and sandbox
-  runtime never link the engine, in any build.
+  and forward it. The CLI, TUI, SDKs, compute drivers, providers, and the
+  workload launcher (`openshell-sandbox`) never link the engine, in any build.
 - Release Dev and branch end-to-end builds set the binary build's
   `experimental` input, which enables the bundle for the gateway and
   supervisor. Pre-release and stable builds do not. Branch checks lint and
@@ -1304,9 +1353,10 @@ maintainers to confirm.
   of more than four `HttpRequest` policies. Each fails closed and is
   reported.
 - **Mixed versions.** Cedar needs a development build of both the gateway
-  and the sandbox runtime. A gateway built without Cedar support rejects
-  Cedar policies, and a gateway with support refuses a runtime that does not
-  advertise it, so a development gateway with a stable or older runtime, or
+  and the supervisor. A gateway built without Cedar support rejects
+  Cedar policies, and a gateway with support refuses a supervisor that does
+  not advertise it, so a development gateway with a stable or older
+  supervisor, or
   a gateway switched from a development build to a stable one over existing
   Cedar sandboxes, fails as a refused command or a sandbox that does not
   start. The remaining case is a gateway released before the `cedar_policy`
@@ -1317,7 +1367,7 @@ maintainers to confirm.
 - **Denials are stronger than YAML removals.** A denial overrides every
   grant, and a binary denial covers the processes that binary launches, so
   it can deny more than an author who expects YAML's remove semantics
-  intends. Symbolic analysis can report the requests a denial adds. In the
+  intends. Symbolic analysis can report the requests a denial removes. In the
   other direction, a binary denial matches by path, so it is not a
   revocation boundary: copying the binary gets around it when another grant
   allows the endpoint. Revoking access means denying the whole endpoint.
@@ -1338,17 +1388,16 @@ maintainers to confirm.
   do not bind the address it uses. YAML `allowed_ips` has the same limit.
 - **Fixed identity.** `process` is set through the API rather than in the
   Cedar text, and policies cannot make useful identity checks yet: every
-  request carries user and group `sandbox`, so identity conditions are
-  always true, and the compute driver selects the runtime identity.
+  request carries the same placeholder user and group, so a policy that
+  reads `principal.user` or `principal.group` is rejected at load, and the
+  compute driver selects the runtime identity.
 - **Build effects.** `cedar-policy` enables `serde_json`'s `preserve_order`
   in every binary that links it, so code assuming sorted JSON keys must sort
   explicitly; the boundary digest already does. Linking Cedar also grew
   `SandboxPolicy` enough that some gateway futures needed boxing. The
   `ai-openshell/cedar` git source is in `Cargo.lock` for every build,
   including builds that do not compile Cedar, so offline packaging must map
-  that source to vendored crates. The RPM build does this through
-  `deploy/rpm/create-vendor-archive.sh`; other offline packaging needs the
-  same mapping.
+  that source to vendored crates.
 
 ## Alternatives
 
