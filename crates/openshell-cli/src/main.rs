@@ -187,6 +187,21 @@ fn apply_auth(tls: &mut TlsOptions, gateway_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Apply stored authentication for a `secret` command. Operator-only commands
+/// authenticate with the gateway's mTLS client certificate alone: the gateway
+/// rejects an operator certificate combined with a bearer token, so they never
+/// load the profile's OIDC or edge credentials, and need no login.
+fn apply_secret_auth(
+    tls: &mut TlsOptions,
+    gateway_name: &str,
+    command: &SecretCommands,
+) -> Result<()> {
+    if matches!(command, SecretCommands::UpdateEndpoints { .. }) {
+        return Ok(());
+    }
+    apply_auth(tls, gateway_name)
+}
+
 /// Apply stored authentication and return a user-facing preparation failure,
 /// if the CLI already knows the credentials cannot be used.
 fn apply_auth_with_status(tls: &mut TlsOptions, gateway_name: &str) -> Option<String> {
@@ -470,6 +485,7 @@ struct Cli {
     /// Gateway name to operate on (resolved from stored metadata).
     #[arg(
         long,
+        visible_alias = "gw",
         short = 'g',
         global = true,
         env = "OPENSHELL_GATEWAY",
@@ -500,6 +516,7 @@ struct Cli {
     /// Workspace scope for resource operations.
     #[arg(
         long,
+        visible_alias = "ws",
         global = true,
         env = "OPENSHELL_WORKSPACE",
         default_value = "default",
@@ -716,6 +733,12 @@ enum Commands {
         /// Sandbox to connect to.
         #[arg(long, alias = "sandbox")]
         name: String,
+
+        /// Known-hosts file of a saved SSH profile, in which the verified host
+        /// key is pinned for `ssh`. Without it the host key is not verified,
+        /// and the connection is refused by default.
+        #[arg(long, conflicts_with = "handoff")]
+        known_hosts: Option<PathBuf>,
     },
 }
 
@@ -1027,7 +1050,7 @@ enum ProviderCommands {
         #[arg(long = "config", value_name = "KEY=VALUE")]
         config: Vec<String>,
 
-        /// Credential expiry (`KEY=TIMESTAMP`). Accepts epoch milliseconds or RFC3339. A zero timestamp clears expiry.
+        /// Credential expiry (`KEY=TIMESTAMP`). Accepts epoch milliseconds, RFC3339, or ISO 8601 with a UTC offset. A zero timestamp clears expiry.
         #[arg(long = "credential-expires-at", value_name = "KEY=TIMESTAMP")]
         credential_expires_at: Vec<String>,
 
@@ -1091,7 +1114,7 @@ enum ProviderRefreshCommands {
         #[arg(long = "material-secret", value_name = "KEY=SECRET")]
         material_secrets: Vec<String>,
 
-        /// Expiry for the current credential. Accepts epoch milliseconds or RFC3339.
+        /// Expiry for the current credential. Accepts epoch milliseconds, RFC3339, or ISO 8601 with a UTC offset.
         #[arg(
             long = "credential-expires-at",
             value_name = "TIMESTAMP",
@@ -1913,7 +1936,7 @@ enum SandboxCommands {
 
         /// Destination path in the sandbox (defaults to its working directory).
         ///
-        /// For an unfiltered single-file upload, an existing directory or a
+        /// For a single-file upload, an existing directory or a
         /// trailing slash places the file inside that directory. A missing
         /// nested path without a trailing slash renames the file.
         dest: Option<String>,
@@ -2675,8 +2698,9 @@ enum SecretCommands {
         #[arg(long = "value-file", value_name = "PATH")]
         value_file: Option<PathBuf>,
 
-        /// Token endpoint provider refresh may send the value to. Repeatable;
-        /// cannot be changed after creation. Omit for a reveal-only secret.
+        /// Token endpoint provider refresh may send the value to. Repeatable.
+        /// Omit for a reveal-only secret. Change later with
+        /// `secret update-endpoints`.
         #[arg(long = "allowed-endpoint", value_name = "URL")]
         allowed_endpoints: Vec<String>,
 
@@ -2715,6 +2739,33 @@ enum SecretCommands {
         /// Replace all labels (KEY=VALUE). Repeatable.
         #[arg(long = "label", value_name = "KEY=VALUE")]
         labels: Option<Vec<String>>,
+
+        /// Output format.
+        #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
+        output: OutputFormat,
+    },
+
+    /// Change the token endpoints a workspace secret may be sent to.
+    ///
+    /// Requires a gateway with `enable_secret_endpoint_updates` and an
+    /// operator mTLS certificate. The value is never read or re-sent.
+    #[command(help_template = LEAF_HELP_TEMPLATE, next_help_heading = "FLAGS")]
+    UpdateEndpoints {
+        /// Secret name.
+        name: String,
+
+        /// Token endpoint to allow. Repeatable.
+        #[arg(long = "add", value_name = "URL", conflicts_with = "clear")]
+        add: Vec<String>,
+
+        /// Allowed endpoint to remove, exactly as `secret get` shows it.
+        /// Repeatable.
+        #[arg(long = "remove", value_name = "URL", conflicts_with = "clear")]
+        remove: Vec<String>,
+
+        /// Remove every endpoint, making the secret reveal-only.
+        #[arg(long)]
+        clear: bool,
 
         /// Output format.
         #[arg(short = 'o', long = "output", value_enum, default_value_t = OutputFormat::Table)]
@@ -4409,6 +4460,7 @@ async fn run_async() -> Result<()> {
             gateway_name,
             name,
             handoff,
+            known_hosts,
         }) => {
             if let Some(handle) = handoff {
                 let (grant, peer) = openshell_core::ssh_handoff::receive(&handle).await?;
@@ -4428,7 +4480,15 @@ async fn run_async() -> Result<()> {
                 let ctx = resolve_gateway(&profile, &endpoint, allow_endpoint_override)?;
                 let mut tls = tls.with_gateway_name(&ctx.name);
                 apply_auth(&mut tls, &ctx.name)?;
-                run::sandbox_ssh_proxy_by_name(&ctx.endpoint, &name, &tls, &cli.workspace).await?;
+                run::sandbox_ssh_proxy_by_name(
+                    &ctx.endpoint,
+                    &ctx.name,
+                    &name,
+                    &tls,
+                    &cli.workspace,
+                    known_hosts,
+                )
+                .await?;
             }
         }
 
@@ -4474,7 +4534,7 @@ async fn run_async() -> Result<()> {
             let ctx = current_gateway()?;
             let endpoint = &ctx.endpoint;
             let mut tls = tls.with_gateway_name(&ctx.name);
-            apply_auth(&mut tls, &ctx.name)?;
+            apply_secret_auth(&mut tls, &ctx.name, &command)?;
             match command {
                 SecretCommands::Create {
                     name,
@@ -4521,6 +4581,27 @@ async fn run_async() -> Result<()> {
                             },
                             description: description.as_deref(),
                             labels: labels.as_deref(),
+                        },
+                        output.as_str(),
+                        &cli.workspace,
+                        &tls,
+                    )
+                    .await?;
+                }
+                SecretCommands::UpdateEndpoints {
+                    name,
+                    add,
+                    remove,
+                    clear,
+                    output,
+                } => {
+                    run::secret_update_endpoints(
+                        endpoint,
+                        run::SecretEndpointsInput {
+                            name: &name,
+                            add: &add,
+                            remove: &remove,
+                            clear,
                         },
                         output.as_str(),
                         &cli.workspace,
@@ -4628,6 +4709,35 @@ mod tests {
     };
     use std::ffi::OsString;
     use std::fs;
+
+    #[test]
+    fn gateway_and_workspace_flag_aliases_parse() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+            "sandbox",
+            "list",
+        ])
+        .expect("aliases should parse before the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "sandbox",
+            "list",
+            "--gw",
+            "prod",
+            "--ws",
+            "team-a",
+        ])
+        .expect("aliases should parse after the subcommand");
+        assert_eq!(cli.gateway.as_deref(), Some("prod"));
+        assert_eq!(cli.workspace, "team-a");
+    }
 
     #[test]
     fn policy_update_parses_explicit_l7_scope_and_endpoint_path() {
@@ -5439,6 +5549,56 @@ mod tests {
     }
 
     #[test]
+    fn operator_secret_commands_never_send_profile_bearer_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        with_tmp_xdg(tmp.path(), || {
+            let mut metadata = edge_metadata("oidc-gateway", "https://gw.example.com");
+            metadata.auth_mode = Some("oidc".to_string());
+            store_gateway_metadata("oidc-gateway", &metadata).unwrap();
+            let update_endpoints = SecretCommands::UpdateEndpoints {
+                name: "app-key".to_string(),
+                add: vec!["https://api.example.com/token".to_string()],
+                remove: Vec::new(),
+                clear: false,
+                output: OutputFormat::Table,
+            };
+            let get = SecretCommands::Get {
+                name: "app-key".to_string(),
+                output: OutputFormat::Table,
+            };
+
+            // Without a cached token, the operator command needs no login.
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &update_endpoints)
+                .expect("operator commands do not require OIDC login");
+            assert!(!tls.is_bearer_auth());
+
+            // With a cached token, the operator command still sends only its
+            // certificate; the gateway rejects a certificate plus a bearer.
+            openshell_bootstrap::oidc_token::store_oidc_token(
+                "oidc-gateway",
+                &openshell_bootstrap::oidc_token::OidcTokenBundle {
+                    access_token: "cached-token".to_string(),
+                    refresh_token: None,
+                    expires_at: None,
+                    issuer: "https://issuer.example.com".to_string(),
+                    client_id: "openshell-cli".to_string(),
+                    client_credentials: false,
+                },
+            )
+            .unwrap();
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &update_endpoints).unwrap();
+            assert!(!tls.is_bearer_auth());
+
+            // Other secret commands keep using the profile's credentials.
+            let mut tls = TlsOptions::default();
+            apply_secret_auth(&mut tls, "oidc-gateway", &get).unwrap();
+            assert_eq!(tls.oidc_token.as_deref(), Some("cached-token"));
+        });
+    }
+
+    #[test]
     fn ssh_proxy_rejects_tokens_in_arguments() {
         assert!(
             Cli::try_parse_from([
@@ -5467,17 +5627,23 @@ mod tests {
                 "my-box",
                 "--workspace",
                 "team-a",
+                "--known-hosts",
+                "/home/u/.config/openshell/known_hosts/my-gateway/openshell-my-box.team-a",
             ])
             .unwrap();
             assert_eq!(cli.workspace, "team-a");
             let Some(Commands::SshProxy {
-                gateway_name, name, ..
+                gateway_name,
+                name,
+                known_hosts,
+                ..
             }) = cli.command
             else {
                 panic!("expected ssh-proxy")
             };
             assert_eq!(gateway_name.as_deref(), Some("my-gateway"));
             assert_eq!(name, "my-box");
+            assert!(known_hosts.is_some());
         }
     }
 
