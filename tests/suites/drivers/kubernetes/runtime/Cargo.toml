@@ -15,6 +15,11 @@ name = "kubernetes-reconcile"
 path = "tests/reconcile.rs"
 harness = false
 
+[[test]]
+name = "kubernetes-join"
+path = "tests/join.rs"
+harness = false
+
 [dependencies]
 kube-support = { path = "../../../../support/kube" }
 openshell-testkit = { path = "../../../../testkit/testkit" }

@@ -903,6 +903,81 @@ mod tests {
         server_task.await.unwrap().unwrap();
     }
 
+    /// Before a Join token is redeemed, a supervisor that fails the pin never
+    /// receives it, and the token never authenticates as a session.
+    #[tokio::test]
+    async fn join_token_needs_the_pinned_supervisor_and_never_serves_as_a_session() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingRedeem(AtomicUsize);
+        impl Redemption for CountingRedeem {
+            fn redeem(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        openshell_crypto::tls::ensure_default_provider();
+        let addr: SocketAddr = "127.0.0.1:5500".parse().unwrap();
+        let route = new_route_handle();
+        let config = sample_config(addr, &route);
+        let runtime_identity = identity(&config).unwrap();
+        let (credentials, pending) = provision_pending(
+            &runtime_identity,
+            config.session_id,
+            &config.gateway_id,
+            addr.to_string(),
+            route,
+            JOIN_TOKEN_TTL,
+        )
+        .unwrap();
+        let redemption = Arc::new(CountingRedeem(AtomicUsize::new(0)));
+        let exchange = Exchange::new(pending.finish(config), redemption.clone()).unwrap();
+        let attempt = |client: Arc<Client>| {
+            let exchange = exchange.clone();
+            async move {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let server =
+                    tokio::spawn(async move { exchange.authenticate(Box::new(server_io)).await });
+                let client = client.authenticate(Box::new(client_io)).await;
+                (client.map(drop), server.await.unwrap().map(drop))
+            }
+        };
+
+        // A supervisor whose CA does not match the pin fails TLS before the
+        // runtime sends its bearer.
+        let mut join: JoinToken = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(credentials.join_token.strip_prefix("OSJOIN1.").unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        join.ca_digest[0] ^= 1;
+        let wrong_pin = Client::new(Credentials {
+            address: credentials.address.clone(),
+            join_token: format!(
+                "OSJOIN1.{}",
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&join).unwrap())
+            ),
+        })
+        .unwrap();
+        let (client, server) = attempt(wrong_pin).await;
+        assert!(client.is_err());
+        assert_eq!(server.unwrap_err(), "runtime TLS handshake failed");
+
+        // The Join bearer offered as a runtime session is refused.
+        let as_session = Client::new(credentials).unwrap();
+        as_session
+            .session
+            .lock()
+            .unwrap()
+            .clone_from(&as_session.credentials.token);
+        let (client, server) = attempt(as_session).await;
+        assert!(client.is_err());
+        assert_eq!(server.unwrap_err(), "unauthorized runtime credential");
+        assert_eq!(redemption.0.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn exchange_rejects_local_join_replay_without_calling_redemption_again() {
         use std::sync::atomic::{AtomicUsize, Ordering};

@@ -32,6 +32,7 @@ mod port_forward;
 mod process;
 mod provider_credentials;
 mod providers;
+mod runtime_join;
 mod settings;
 mod signals_scheduling;
 mod smoke;
