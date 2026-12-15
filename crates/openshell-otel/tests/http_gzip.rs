@@ -10,7 +10,9 @@ mod test_environment;
 #[tokio::test]
 async fn http_exports_honor_the_compression_variable() {
     test_environment::Environment::new()
+        .set("OTEL_TRACES_SAMPLER", "parentbased_always_on")
         .set("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")
+        .remove("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION")
         .run_async(async {
             let mut collector = OtlpHttpTestServer::start().await;
             let provider = OtlpTarget::new(&OtlpExportConfig {

@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! The only test in its binary, since it installs process-wide tracing.
-
 use openshell_otel::{DeferredExportConfig, Protocol, compute_driver_tracing};
 use openshell_otel_test_support::OtlpTestServer;
+
+#[path = "../../../tests/support/environment.rs"]
+mod test_environment;
 
 const TRACE_ID: [u8; 16] = [
     0x0a, 0xf7, 0x65, 0x19, 0x16, 0xcd, 0x43, 0xdd, 0x84, 0x48, 0xeb, 0x21, 0x1c, 0x80, 0x31, 0x9c,
@@ -14,6 +15,14 @@ const TRACEPARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-
 
 #[tokio::test(flavor = "multi_thread")]
 async fn export_starts_after_install_once_and_keeps_the_parent_trace() {
+    test_environment::Environment::new()
+        .remove("RUST_LOG")
+        .set("OTEL_TRACES_SAMPLER", "parentbased_always_on")
+        .run_async(check_deferred_export())
+        .await;
+}
+
+async fn check_deferred_export() {
     const TRACING: openshell_otel::ComputeDriverTracing = compute_driver_tracing!();
     let collector = OtlpTestServer::start().await;
     let tracing = openshell_otel::install_deferred_driver_tracing(TRACING, "info", false);

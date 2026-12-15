@@ -17,7 +17,9 @@ pub async fn check_export_over_tls(server_trusted: bool, check: impl FnOnce(bool
     let roots = fixtures.path().join("ca.pem");
     test_environment::Environment::new()
         .set("SSL_CERT_FILE", &roots)
+        .set("OTEL_TRACES_SAMPLER", "parentbased_always_on")
         .set("OTEL_EXPORTER_OTLP_COMPRESSION", "gzip")
+        .remove("OTEL_EXPORTER_OTLP_TRACES_COMPRESSION")
         .run_async(async {
             let trusted = TestPki::generate();
             std::fs::write(&roots, &trusted.ca_pem).unwrap();

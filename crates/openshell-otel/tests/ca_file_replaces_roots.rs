@@ -32,6 +32,7 @@ async fn a_ca_file_replaces_the_platform_roots() {
     let roots = fixtures.path().join("ca.pem");
     test_environment::Environment::new()
         .set("SSL_CERT_FILE", &roots)
+        .set("OTEL_TRACES_SAMPLER", "parentbased_always_on")
         .run_async(async {
             let platform = TestPki::generate();
             let configured = TestPki::generate();
