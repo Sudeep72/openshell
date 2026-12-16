@@ -6,7 +6,6 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -230,7 +229,6 @@ pub struct Exchange {
     issuer: SessionJwtIssuer,
     config: JoinServerConfig,
     redemption: Arc<dyn Redemption>,
-    redeemed: AtomicBool,
 }
 
 impl Exchange {
@@ -274,7 +272,6 @@ impl Exchange {
             issuer,
             config,
             redemption,
-            redeemed: AtomicBool::new(false),
         }))
     }
 
@@ -309,11 +306,8 @@ impl Exchange {
                 return Err("runtime credential does not name this launch".into());
             }
             if bootstrap {
-                if self.redeemed.load(Ordering::Acquire) {
-                    return Err("runtime Join token was already redeemed".into());
-                }
+                // The gateway records redemption durably and refuses replays.
                 self.redemption.redeem().await?;
-                self.redeemed.store(true, Ordering::Release);
             }
             let token = self
                 .issuer
@@ -979,14 +973,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exchange_rejects_local_join_replay_without_calling_redemption_again() {
+    async fn exchange_rejects_a_join_replay_the_gateway_refuses() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        /// Redeems once, then refuses like the gateway's durable record.
         struct CountingRedeem(AtomicUsize);
         impl Redemption for CountingRedeem {
             fn redeem(&self) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { Ok(()) })
+                let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+                Box::pin(async move {
+                    first
+                        .then_some(())
+                        .ok_or_else(|| "Join token was already redeemed".to_string())
+                })
             }
         }
 
@@ -1026,6 +1025,6 @@ mod tests {
         assert!(replay.authenticate(Box::new(client_io)).await.is_err());
         let err = server_task.await.unwrap().err().unwrap();
         assert!(err.contains("already redeemed"), "unexpected error: {err}");
-        assert_eq!(redemption.0.load(Ordering::SeqCst), 1);
+        assert_eq!(redemption.0.load(Ordering::SeqCst), 2);
     }
 }
