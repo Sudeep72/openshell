@@ -84,3 +84,7 @@
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
     - ubuntu-k3s/k3s-spire
+- test: provider_token_exchange::exchange_uses_renewed_subject_in_running_sandbox
+  issue: https://github.com/ai-openshell/openshell/issues/6651
+  environments:
+    - ubuntu-k3s/k3s-spire
