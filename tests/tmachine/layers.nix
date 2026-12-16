@@ -181,6 +181,15 @@ let
       ;
     mkLayer = buildLayer (_: [ ]);
   };
+  docker = import ./runtimes/docker.nix {
+    inherit
+      lib
+      unit
+      mkLayer
+      runtimeFact
+      testEnvFile
+      ;
+  };
   podman = import ./runtimes/podman.nix {
     inherit
       lib
@@ -213,9 +222,12 @@ in
   bootLayers = lib.mapAttrs (_: layer: [ layer ]) boot;
   inherit (podman) basePodmanRootful basePodmanRootless;
   inherit (k3s) baseK3s k3sImages;
-  baseDocker = import ./runtimes/docker.nix { inherit mkLayer runtimeFact testEnvFile; };
+  inherit (docker) baseDocker;
   applyFeature = import ./apply-feature.nix {
-    inherit pkgs mkLayer unit;
-    inherit (podman) podmanFixture;
+    inherit pkgs mkLayer;
+    fixtures = {
+      docker = docker.dockerFixture;
+      podman = podman.podmanFixture;
+    };
   };
 }
