@@ -1028,15 +1028,15 @@ fn example_multi_agent_notepad() {
 }
 
 #[test]
-fn example_e2e_policy_advisor() {
+fn example_policy_advisor_fixture() {
     check(
         &Example::new(
-            "e2e/policy-advisor",
-            include_str!("../../../../e2e/policy-advisor/policy.template.yaml"),
-            include_str!("../../../../e2e/policy-advisor/policy.template.cedar"),
+            "fixtures/policy-advisor",
+            include_str!("../../fixtures/policy-advisor/policy.template.yaml"),
+            include_str!("../../fixtures/policy-advisor/policy.template.cedar"),
         )
         .with_middleware(include_str!(
-            "../../../../e2e/policy-advisor/middleware.yaml"
+            "../../fixtures/policy-advisor/middleware.yaml"
         )),
         &none,
     );
@@ -1057,7 +1057,8 @@ fn example_gator() {
     );
 }
 
-/// Values `e2e/mcp-conformance/render-policy.py` substitutes for a server URL
+/// Values for the MCP fixture's placeholders, as the removed
+/// `e2e/mcp-conformance/render-policy.py` substituted them for a server URL
 /// on `host`, port 41234, path `/mcp`, and the default MCP revision.
 ///
 /// Like Python's `string.Template`, `$$` escapes a `$`, so an escaped
@@ -1090,12 +1091,12 @@ fn mcp_conformance(name: &'static str, host: &str) -> Example {
         workdir: "/opt/mcp-conformance",
         ..Example::new(
             name,
-            include_str!("../../../../e2e/mcp-conformance/policy-template.yaml"),
-            include_str!("../../../../e2e/mcp-conformance/policy-template.cedar"),
+            include_str!("../../fixtures/mcp-conformance/policy-template.yaml"),
+            include_str!("../../fixtures/mcp-conformance/policy-template.cedar"),
         )
     }
     .with_middleware(include_str!(
-        "../../../../e2e/mcp-conformance/middleware-template.yaml"
+        "../../fixtures/mcp-conformance/middleware-template.yaml"
     ))
     .rendered(&values)
 }
@@ -1104,7 +1105,7 @@ fn mcp_conformance(name: &'static str, host: &str) -> Example {
 #[test]
 fn example_mcp_conformance_runner_address() {
     check(
-        &mcp_conformance("e2e/mcp-conformance (IP)", "172.18.0.3"),
+        &mcp_conformance("fixtures/mcp-conformance (IP)", "172.18.0.3"),
         &none,
     );
 }
@@ -1114,7 +1115,7 @@ fn example_mcp_conformance_runner_address() {
 fn example_mcp_conformance_host_alias() {
     check(
         &mcp_conformance(
-            "e2e/mcp-conformance (host alias)",
+            "fixtures/mcp-conformance (host alias)",
             "host.openshell.internal",
         ),
         &none,

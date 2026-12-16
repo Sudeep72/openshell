@@ -16,12 +16,15 @@ use openshell_sandbox_backend::test_support as rpc_test;
 
 use crate::identity::{BinaryIdentityCache, SuppliedIdentityError};
 use crate::l7::correlation::{HttpOutcome, RequestStage};
+use crate::l7::credential_preparation::{CredentialPreparation, CredentialStage};
 use crate::l7::tls::ProxyTlsState;
+use crate::metrics::{self, Outcome, Route, Timer};
+#[cfg(any(test, feature = "test-support"))]
+use crate::policy_dns::ResolvedEndpointStore;
 #[cfg(any(test, feature = "test-support"))]
 use crate::policy_dns::SocketTrustedResolver;
 use crate::policy_dns::{
-    ConnectLookupError, MappingLookup, MappingLookupError, PolicyDnsService, PolicyEndpointId,
-    ResolvedEndpointStore,
+    ConnectLookupError, MappingLookup, MappingLookupError, PolicyDnsService, TrustedResolver,
 };
 use crate::policy_engine::PolicyEngine;
 use crate::policy_local::{POLICY_LOCAL_HOST, PolicyLocalContext};
@@ -42,7 +45,7 @@ use openshell_core::net::{
 };
 use openshell_core::policy::ProxyPolicy;
 use openshell_core::provider_credentials::ProviderCredentialState;
-use openshell_core::secrets::{self, SecretResolver, rewrite_header_line_checked};
+use openshell_core::secrets::{self, SecretResolver};
 #[cfg(any(test, feature = "test-support"))]
 use openshell_isolation_interface::contract::ExecutableIdentity as ContractExecutableIdentity;
 use openshell_isolation_interface::contract::{
@@ -138,12 +141,11 @@ fn is_reserved_relay_destination(destination: SocketAddr) -> bool {
 
 use self::destination::{
     DestinationDenial, DestinationDenialKind, DestinationRequest, DestinationValidationPlan,
-    build_pinned_validation_plan, build_validation_plan, filter_resolved_addresses,
-    validate_destination,
+    build_validation_plan, validate_destination,
 };
 use self::egress::{
-    EgressDecision, EgressIntent, EndpointDecision, IdentityUnavailableReason, L7ConfigSnapshot,
-    L7RouteSnapshot, ProcessIdentityEvidence,
+    DecisionProvenance, EgressDecision, EgressIntent, EndpointDecision, IdentityUnavailableReason,
+    L7ConfigSnapshot, L7RouteSnapshot, ProcessIdentityEvidence,
 };
 
 const MAX_HEADER_BYTES: usize = 8192;
@@ -754,6 +756,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires port 80 and an active context",
                 "transparent_tcp_policy_local_invalid_destination",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -778,6 +781,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 "sandbox-local policy API requires a verified workload identity",
                 "transparent_tcp_policy_local_identity_unavailable",
+                None,
             );
             let _ = completion.send(TcpOpenDecision::Denied(denial));
             return None;
@@ -807,6 +811,7 @@ async fn preauthorize_transparent_open(
                     &binary_identity,
                     &error.to_string(),
                     "transparent_tcp_mapping_denied",
+                    None,
                 );
                 let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
                 return None;
@@ -845,6 +850,7 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             reason,
             status_detail,
+            Some(decision.provenance()),
         );
         if supplied_authorization.denial.is_none()
             && !is_always_blocked_ip(destination.ip())
@@ -873,49 +879,56 @@ async fn preauthorize_transparent_open(
             &binary_identity,
             &denial.reason,
             "transparent_tcp_destination_denied",
+            Some(decision.provenance()),
         );
         let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
         return None;
     }
-    // A synthetic destination may dial only the addresses pinned for the
-    // generation that produced this decision. Re-acquiring the mapping at that
-    // generation keeps a policy reload between correlation and authorization
-    // from falling back to resolving the name again. Observation records pin
-    // no addresses, so they never reach an upstream dial.
+    // A synthetic destination may dial only the addresses its mapping pins
+    // that this decision's destination rules permit, refreshed through the
+    // trusted resolver if it expired during authorization. Observation
+    // records pin no addresses, so they never reach an upstream dial.
     let pinned_plan = match &intent {
         None => None,
-        Some(intent) => match policy_dns
-            .ok_or(MappingLookupError::Missing)
-            .and_then(|service| pinned_transparent_plan(service.store(), destination, &decision))
-        {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                let (reason, status_detail) = match error {
-                    _ if intent.record.is_observation() => (
-                        "unapproved DNS observation cannot authorize egress".to_string(),
-                        "transparent_tcp_observation_denied",
-                    ),
-                    MappingLookupError::InvalidMapping => (
-                        "policy DNS produced an invalid pinned destination".to_string(),
-                        "transparent_tcp_destination_denied",
-                    ),
-                    error => (
-                        format!("transparent destination mapping is unavailable: {error}"),
-                        "transparent_tcp_mapping_denied",
-                    ),
-                };
-                warn!(%destination, %reason, "Denied staged transparent connection");
-                emit_staged_transparent_denial(
-                    destination,
-                    mapped_host,
-                    &binary_identity,
-                    &reason,
-                    status_detail,
-                );
-                let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
-                return None;
+        Some(intent) => {
+            let pinned = match policy_dns {
+                Some(service) => {
+                    pinned_transparent_plan(service.as_ref(), destination, &decision).await
+                }
+                None => Err(MappingLookupError::Missing),
+            };
+            match pinned {
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    let (reason, status_detail) = match error {
+                        _ if intent.record.is_observation() => (
+                            "unapproved DNS observation cannot authorize egress".to_string(),
+                            "transparent_tcp_observation_denied",
+                        ),
+                        MappingLookupError::InvalidMapping => (
+                            "policy DNS produced an invalid pinned destination".to_string(),
+                            "transparent_tcp_destination_denied",
+                        ),
+                        error => (
+                            format!("transparent destination mapping is unavailable: {error}"),
+                            "transparent_tcp_mapping_denied",
+                        ),
+                    };
+                    warn!(%destination, %reason, "Denied staged transparent connection");
+                    emit_staged_transparent_denial(
+                        destination,
+                        mapped_host,
+                        &binary_identity,
+                        &reason,
+                        status_detail,
+                        Some(decision.provenance()),
+                    );
+                    let _ =
+                        completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
+                    return None;
+                }
             }
-        },
+        }
     };
     if let Some(plan) = pinned_plan {
         decision.endpoint.destination = Some(plan);
@@ -943,6 +956,7 @@ async fn preauthorize_transparent_open(
                 &binary_identity,
                 &denial.reason,
                 "transparent_tcp_destination_denied",
+                Some(decision.provenance()),
             );
             let _ = completion.send(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination));
             return None;
@@ -970,8 +984,7 @@ pub(crate) struct StagedOpenOutcome {
     pub(crate) decision: TcpOpenDecision,
     /// The addresses the admitted connection may dial; empty when refused.
     pub(crate) dial_addresses: Vec<SocketAddr>,
-    /// Whether the decision's matched endpoints correlate with the policy DNS
-    /// mapping, which the transparent TCP listener also requires.
+    /// Whether the admitted decision names the policy-backed DNS mapping.
     pub(crate) correlated: bool,
 }
 
@@ -1039,15 +1052,16 @@ pub(crate) async fn stage_transparent_open_for_test(
         };
     };
     let correlated = store
-        .lookup(
+        .lookup_intent(
             destination.ip(),
             destination.port(),
-            egress.policy_generation,
             std::time::Instant::now(),
         )
         .ok()
-        .and_then(|mapping| correlated_endpoint(&egress.endpoint.matched_endpoints, &mapping))
-        .is_some();
+        .is_some_and(|mapping| {
+            !mapping.record.is_observation()
+                && mapping.record.normalized_name.as_str() == egress.intent.destination.host
+        });
     StagedOpenOutcome {
         decision,
         dial_addresses: connector.addrs().to_vec(),
@@ -1069,7 +1083,7 @@ pub(crate) fn connect_destination_outcome_for_test(
     input: &crate::policy_types::NetworkInput,
     addresses: &[IpAddr],
 ) -> String {
-    let Ok(authorization) = engine.authorize_egress(input) else {
+    let Ok(authorization) = metrics::authorize_egress(engine, input) else {
         return "deny".to_string();
     };
     if matches!(authorization.action, NetworkAction::Deny { .. }) {
@@ -1128,12 +1142,15 @@ pub(crate) fn connect_destination_outcome_for_test(
     .to_string()
 }
 
+/// `decided_by` names the engine and generation of the egress decision that
+/// denied the open, or is `None` when the open failed before policy evaluation.
 fn emit_staged_transparent_denial(
     destination: SocketAddr,
     mapped_host: Option<&str>,
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
 ) {
     egress_emit!(build_staged_transparent_denial_event(
         destination,
@@ -1141,6 +1158,7 @@ fn emit_staged_transparent_denial(
         identity,
         reason,
         status_detail,
+        decided_by,
     ));
 }
 
@@ -1150,6 +1168,7 @@ fn build_staged_transparent_denial_event(
     identity: &Result<ContractBinaryIdentity, ResolveError>,
     reason: &str,
     status_detail: &'static str,
+    decided_by: Option<DecisionProvenance>,
 ) -> openshell_ocsf::OcsfEvent {
     let (binary, ancestors, cmdline, process) = identity.as_ref().map_or_else(
         |_| ("-".to_string(), "-".to_string(), "-".to_string(), None),
@@ -1173,7 +1192,7 @@ fn build_staged_transparent_denial_event(
         },
     );
     let pid = process.map_or_else(|| "-".to_string(), |process| process.pid.to_string());
-    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
@@ -1182,7 +1201,11 @@ fn build_staged_transparent_denial_event(
         .dst_endpoint(transparent_destination_endpoint(destination, mapped_host))
         .actor_process(egress::actor_process(
             &binary, &pid, &ancestors, &cmdline, process,
-        ))
+        ));
+    if let Some(provenance) = decided_by {
+        builder = builder.firewall_rule_value(provenance.rule("-"));
+    }
+    builder
         .message(format!("Transparent TCP denied before relay: {reason}"))
         .status_detail(status_detail)
         .build()
@@ -1202,8 +1225,8 @@ fn transparent_destination_endpoint(
 /// Logical destination recovered for a staged transparent TCP open.
 struct TransparentTarget {
     host: String,
-    /// Policy DNS correlation for a synthetic destination, read at the
-    /// generation current when the open arrived. `None` outside the pools.
+    /// Policy DNS correlation for a synthetic destination. `None` outside the
+    /// pools.
     intent: Option<MappingLookup>,
 }
 
@@ -1233,47 +1256,37 @@ async fn resolve_transparent_target(
     }
 }
 
-/// Re-acquire a policy DNS mapping at the generation that produced
-/// `decision`, select only process-authorized endpoint contracts, and apply
-/// the hydrated destination restrictions before pinning. Observation records,
-/// stale mappings, unmatched endpoints, and unmapped ports fail closed.
-fn pinned_transparent_plan(
-    store: &ResolvedEndpointStore,
+/// Pin a policy DNS destination to the mapping's addresses that `decision`'s
+/// hydrated destination rules permit. The mapping may predate the policy that
+/// made the decision; only its addresses are used. A mapping that expired
+/// during authorization is refreshed first. Observation records, failed
+/// refreshes and addresses the rules reject fail closed.
+async fn pinned_transparent_plan<R: TrustedResolver>(
+    dns: &PolicyDnsService<R>,
     destination: SocketAddr,
     decision: &EgressDecision,
 ) -> std::result::Result<DestinationValidationPlan, MappingLookupError> {
-    let mapping = store.lookup(
-        destination.ip(),
-        destination.port(),
-        decision.policy_generation,
-        std::time::Instant::now(),
-    )?;
-    let endpoint_ids = decision
-        .endpoint
-        .matched_endpoints
-        .iter()
-        .map(|endpoint| PolicyEndpointId {
-            policy_name: endpoint.policy_name.clone(),
-            endpoint_index: endpoint.endpoint_index,
-        })
-        .collect::<Vec<_>>();
-    let addresses = mapping.pinned_addresses_for(&endpoint_ids)?;
     let plan = decision
         .endpoint
         .destination
         .as_ref()
         .ok_or(MappingLookupError::InvalidMapping)?;
-    let addresses = filter_resolved_addresses(
-        plan,
-        mapping.record.normalized_name.as_str(),
+    let pinned = dns
+        .lookup_for_pin(destination.ip(), destination.port())
+        .await?
+        .pinned_plan(plan)?;
+    let destination::AddressAuthorization::PinnedResolved(addresses) = pinned.address_authorization
+    else {
+        return Err(MappingLookupError::InvalidMapping);
+    };
+    destination::build_pinned_validation_plan(policy_admitted_addresses(
+        decision,
         destination.port(),
-        &addresses,
-    )
-    .map_err(|_| MappingLookupError::InvalidMapping)?;
-    build_pinned_validation_plan(addresses).map_err(|_| MappingLookupError::InvalidMapping)
+        addresses,
+    ))
+    .map_err(|_| MappingLookupError::InvalidMapping)
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn policy_admitted_addresses(
     decision: &EgressDecision,
     port: u16,
@@ -1340,6 +1353,7 @@ impl TransparentTcpHandle {
         activity_tx: Option<ActivitySender>,
         upstream_proxy_args: &upstream_proxy::UpstreamProxyArgs,
         engine_ready: tokio::sync::watch::Receiver<bool>,
+        trusted_host_gateway: Option<IpAddr>,
     ) -> Result<Self> {
         let upstream_proxy = Arc::new(
             UpstreamProxyConfig::from_args(upstream_proxy_args)
@@ -1392,6 +1406,7 @@ impl TransparentTcpHandle {
                             denial_tx,
                             activity_tx,
                             upstream_proxy,
+                            trusted_host_gateway,
                         )
                         .await
                         {
@@ -1417,25 +1432,6 @@ impl Drop for TransparentTcpHandle {
     }
 }
 
-/// Returns the first endpoint an egress decision matched that the policy DNS
-/// mapping the connection dialed also contains.
-///
-/// `None` means the decision and the mapping name no common endpoint, so the
-/// transparent TCP listener refuses the connection.
-#[cfg(any(target_os = "linux", feature = "test-support"))]
-pub(crate) fn correlated_endpoint(
-    matched_endpoints: &[crate::policy_types::MatchedEndpoint],
-    mapping: &MappingLookup,
-) -> Option<PolicyEndpointId> {
-    matched_endpoints
-        .iter()
-        .map(|endpoint| PolicyEndpointId {
-            policy_name: endpoint.policy_name.clone(),
-            endpoint_index: endpoint.endpoint_index,
-        })
-        .find(|candidate| mapping.endpoint_ids().any(|mapped| mapped == candidate))
-}
-
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn handle_transparent_tcp_connection(
@@ -1448,6 +1444,7 @@ async fn handle_transparent_tcp_connection(
     denial_tx: Option<mpsc::UnboundedSender<DenialEvent>>,
     activity_tx: Option<ActivitySender>,
     upstream_proxy: Arc<Option<UpstreamProxyConfig>>,
+    trusted_host_gateway: Option<IpAddr>,
 ) -> Result<()> {
     let workload_addr = client.peer_addr().into_diagnostic()?;
     let original = original_destination(&client).into_diagnostic()?;
@@ -1455,13 +1452,13 @@ async fn handle_transparent_tcp_connection(
         Ok(mapping) => mapping,
         Err(error) => {
             warn!(%original, %error, "Denied transparent connection mapping");
-            let cause = match error {
-                ConnectLookupError::Mapping(error) => error,
-                ConnectLookupError::Refresh(_) | ConnectLookupError::Backoff => {
-                    MappingLookupError::Expired
-                }
-            };
-            emit_transparent_mapping_denial(workload_addr, original, None, cause);
+            emit_transparent_mapping_denial(
+                workload_addr,
+                original,
+                None,
+                error.mapping_error(),
+                None,
+            );
             emit_activity(&activity_tx, true, "transparent_tcp_mapping");
             return Ok(());
         }
@@ -1475,7 +1472,7 @@ async fn handle_transparent_tcp_connection(
     let cache = identity_cache.clone();
     let pid = entrypoint_pid.clone();
     let parent = connect_span.clone();
-    let decision = tokio::task::spawn_blocking(move || {
+    let mut decision = tokio::task::spawn_blocking(move || {
         parent.in_scope(|| authorize_egress_intent(connection, &engine, &cache, &pid, intent))
     })
     .await
@@ -1505,100 +1502,47 @@ async fn handle_transparent_tcp_connection(
             original,
             Some(&host),
             MappingLookupError::EndpointMismatch,
+            Some(decision.provenance()),
         );
         emit_activity(&activity_tx, true, "transparent_tcp_mapping");
         return Ok(());
     }
 
-    // Authorization may race a policy reload. Re-pin the exact generation
-    // that produced the decision, then reacquire the DNS mapping against that
-    // generation before correlating endpoint identity or constructing a
-    // connector. This prevents combining an old DNS answer with a newer
-    // policy decision (or vice versa).
-    let Ok(generation_guard) =
-        relay::pin_policy_generation(&network_engine, decision.policy_generation)
-    else {
-        emit_transparent_mapping_denial(
-            workload_addr,
-            original,
-            Some(&host),
-            MappingLookupError::StalePolicy,
-        );
-        emit_activity(&activity_tx, true, "transparent_tcp_mapping");
-        return Ok(());
-    };
-    let mapping = match dns.store().lookup(
-        original.ip(),
-        original.port(),
-        decision.policy_generation,
-        std::time::Instant::now(),
-    ) {
-        Ok(mapping) => mapping,
-        Err(error) => {
-            emit_transparent_mapping_denial(workload_addr, original, Some(&host), error);
+    let (generation_guard, connector) = match pin_transparent_tcp(
+        dns.as_ref(),
+        &network_engine,
+        trusted_host_gateway,
+        original,
+        &mut decision,
+    )
+    .instrument(egress::resolve_span(&connect_span))
+    .await
+    {
+        Ok(pinned) => pinned,
+        Err(TransparentPinRefusal::Destination(denial)) => {
+            warn!(%original, reason = %denial.reason, "Denied transparent TCP destination");
+            emit_transparent_mapping_denial(
+                workload_addr,
+                original,
+                Some(&host),
+                MappingLookupError::InvalidMapping,
+                Some(decision.provenance()),
+            );
+            emit_activity(&activity_tx, true, "transparent_tcp_mapping");
+            return Ok(());
+        }
+        Err(TransparentPinRefusal::Mapping(error)) => {
+            emit_transparent_mapping_denial(
+                workload_addr,
+                original,
+                Some(&host),
+                error,
+                Some(decision.provenance()),
+            );
             emit_activity(&activity_tx, true, "transparent_tcp_mapping");
             return Ok(());
         }
     };
-
-    let Some(endpoint_id) = correlated_endpoint(&decision.endpoint.matched_endpoints, &mapping)
-    else {
-        let reason = "authorized endpoint did not match DNS correlation";
-        emit_transparent_policy_denial(&decision, workload_addr, &host, port);
-        emit_denial(
-            &denial_tx,
-            &host,
-            port,
-            decision
-                .binary
-                .as_ref()
-                .map_or("-", |path| path.to_str().unwrap_or("-")),
-            &decision,
-            reason,
-            "transparent-tcp",
-        );
-        emit_activity(&activity_tx, true, "transparent_tcp_policy");
-        return Ok(());
-    };
-
-    let connector = mapping
-        .connector_for(&endpoint_id)
-        .instrument(egress::resolve_span(&connect_span))
-        .await
-        .map_err(|error| {
-            miette::miette!("transparent TCP pinned destination is invalid: {error}")
-        })?;
-    let admitted = policy_admitted_addresses(
-        &decision,
-        port,
-        connector.addrs().iter().map(SocketAddr::ip).collect(),
-    );
-    if admitted.is_empty() {
-        let reason = "no pinned address passed the policy destination rules";
-        emit_transparent_policy_denial(&decision, workload_addr, &host, port);
-        emit_denial(
-            &denial_tx,
-            &host,
-            port,
-            decision
-                .binary
-                .as_ref()
-                .map_or("-", |path| path.to_str().unwrap_or("-")),
-            &decision,
-            reason,
-            "transparent-tcp",
-        );
-        emit_activity(&activity_tx, true, "transparent_tcp_destination");
-        return Ok(());
-    }
-    let connector = destination::UpstreamConnector::new(
-        &host,
-        port,
-        admitted
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, port))
-            .collect(),
-    );
     let mut ctx = relay::http_context(
         &decision,
         None,
@@ -1694,7 +1638,14 @@ async fn handle_transparent_tcp_connection(
         }
     ));
     emit_activity(&activity_tx, false, "transparent_tcp");
-    relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await
+    relay::relay_tcp(
+        &mut client,
+        &mut upstream,
+        &generation_guard,
+        &ctx,
+        decision.engine,
+    )
+    .await
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -1751,7 +1702,11 @@ fn build_transparent_tcp_allow_ocsf_event(
         ))
         .src_endpoint_addr(audit.workload.ip(), audit.workload.port())
         .actor_process(Process::from_bypass(audit.binary, audit.pid, ""))
-        .firewall_rule(audit.policy_name, audit.engine)
+        .firewall_rule_at_generation(
+            audit.policy_name,
+            audit.engine,
+            audit.authorization_policy_generation,
+        )
         .unmapped("matched_policy", audit.policy_name)
         .unmapped("normalized_domain", audit.normalized_domain)
         .unmapped("logical_destination", logical_destination)
@@ -1805,35 +1760,105 @@ fn original_destination(stream: &TcpStream) -> std::io::Result<SocketAddr> {
     }
 }
 
+/// Why [`pin_transparent_tcp`] refused an authorized connection.
+#[derive(Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+enum TransparentPinRefusal {
+    /// The deciding endpoint's destination rules could not be built.
+    Destination(DestinationDenial),
+    /// The policy DNS mapping cannot pin the connection.
+    Mapping(MappingLookupError),
+}
+
+/// Pin a transparent TCP connection to `original` that `decision` allowed:
+/// hydrate the decision's destination rules the way policy DNS built them for
+/// the name, hold the decision's policy generation, and build the connector
+/// from the mapping's addresses those rules permit. A mapping that expired
+/// during authorization is refreshed through the trusted resolver; the name
+/// is never resolved any other way.
+///
+/// Authorization may race a policy reload: the generation guard is checked
+/// again before dialing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+async fn pin_transparent_tcp<R: TrustedResolver>(
+    dns: &PolicyDnsService<R>,
+    network_engine: &PolicyEngine,
+    trusted_host_gateway: Option<IpAddr>,
+    original: SocketAddr,
+    decision: &mut EgressDecision,
+) -> std::result::Result<
+    (PolicyGenerationGuard, destination::UpstreamConnector),
+    TransparentPinRefusal,
+> {
+    hydrate_destination_plan(decision, trusted_host_gateway, None)
+        .map_err(TransparentPinRefusal::Destination)?;
+    let generation_guard = relay::pin_policy_generation(network_engine, decision, None)
+        .map_err(|_| TransparentPinRefusal::Mapping(MappingLookupError::PolicyChanged))?;
+    let plan = pinned_transparent_plan(dns, original, decision)
+        .await
+        .map_err(TransparentPinRefusal::Mapping)?;
+    let connector = validate_destination(DestinationRequest {
+        host: &decision.intent.destination.host,
+        port: original.port(),
+        sandbox_entrypoint_pid: 0,
+        plan: &plan,
+    })
+    .await
+    .map_err(|_| TransparentPinRefusal::Mapping(MappingLookupError::InvalidMapping))?;
+    Ok((generation_guard, connector))
+}
+
 #[cfg(target_os = "linux")]
 fn emit_transparent_mapping_denial(
     workload: SocketAddr,
     original: SocketAddr,
     mapped_host: Option<&str>,
     error: MappingLookupError,
+    decided_by: Option<DecisionProvenance>,
 ) {
+    egress_emit!(build_transparent_mapping_denial_event(
+        workload,
+        original,
+        mapped_host,
+        error,
+        decided_by,
+    ));
+}
+
+/// `decided_by` names the engine and generation of the egress decision made
+/// before the mapping check, or is `None` when the open failed before policy
+/// evaluation.
+#[cfg(target_os = "linux")]
+fn build_transparent_mapping_denial_event(
+    workload: SocketAddr,
+    original: SocketAddr,
+    mapped_host: Option<&str>,
+    error: MappingLookupError,
+    decided_by: Option<DecisionProvenance>,
+) -> openshell_ocsf::OcsfEvent {
     let detail = match error {
         MappingLookupError::Missing => "transparent_tcp_mapping_missing",
         MappingLookupError::Expired => "transparent_tcp_mapping_expired",
-        MappingLookupError::StalePolicy => "transparent_tcp_mapping_stale_policy",
-        MappingLookupError::PortMismatch => "transparent_tcp_port_mismatch",
+        MappingLookupError::PolicyChanged => "transparent_tcp_mapping_stale_policy",
         MappingLookupError::EndpointMismatch
         | MappingLookupError::InvalidMapping
         | MappingLookupError::LockPoisoned => "transparent_tcp_destination_denied",
     };
-    egress_emit!(
-        NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
-            .activity(ActivityId::Open)
-            .action(ActionId::Denied)
-            .disposition(DispositionId::Blocked)
-            .severity(SeverityId::Medium)
-            .status(StatusId::Failure)
-            .dst_endpoint(transparent_destination_endpoint(original, mapped_host))
-            .src_endpoint_addr(workload.ip(), workload.port())
-            .message(format!("Transparent TCP denied: {error}"))
-            .status_detail(detail)
-            .build()
-    );
+    let mut builder = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+        .activity(ActivityId::Open)
+        .action(ActionId::Denied)
+        .disposition(DispositionId::Blocked)
+        .severity(SeverityId::Medium)
+        .status(StatusId::Failure)
+        .dst_endpoint(transparent_destination_endpoint(original, mapped_host))
+        .src_endpoint_addr(workload.ip(), workload.port());
+    if let Some(provenance) = decided_by {
+        builder = builder.firewall_rule_value(provenance.rule("-"));
+    }
+    builder
+        .message(format!("Transparent TCP denied: {error}"))
+        .status_detail(detail)
+        .build()
 }
 
 #[cfg(target_os = "linux")]
@@ -1865,7 +1890,7 @@ fn emit_transparent_policy_denial(
             .dst_endpoint(Endpoint::from_domain(host, port))
             .src_endpoint_addr(workload.ip(), workload.port())
             .actor_process(Process::from_bypass(&binary, &pid, "-"))
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("Transparent TCP denied {host}:{port}"))
             .status_detail(status_detail)
             .build()
@@ -2278,8 +2303,8 @@ fn build_connect_allow_ocsf_event(
     port: u16,
     actor: &Process,
     policy: &str,
+    provenance: DecisionProvenance,
     l7_inspection: bool,
-    engine: &str,
 ) -> openshell_ocsf::OcsfEvent {
     let connect_msg = if l7_inspection {
         "CONNECT_L7"
@@ -2295,7 +2320,7 @@ fn build_connect_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_value(provenance.rule(policy))
         .message(format!("{connect_msg} allowed {host}:{port}"))
         .build()
 }
@@ -2309,7 +2334,7 @@ fn build_forward_allow_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
-    engine: &str,
+    provenance: DecisionProvenance,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::for_http_method(method))
@@ -2324,7 +2349,7 @@ fn build_forward_allow_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, engine)
+        .firewall_rule_value(provenance.rule(policy))
         .message(format!("FORWARD allowed {method} {host}:{port}{path}"))
         .build()
 }
@@ -2487,7 +2512,7 @@ fn build_forward_policy_deny_ocsf_event(
     path: &str,
     actor: &Process,
     reason: &str,
-    engine: &str,
+    provenance: DecisionProvenance,
 ) -> openshell_ocsf::OcsfEvent {
     HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Other)
@@ -2502,7 +2527,7 @@ fn build_forward_policy_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule("-", engine)
+        .firewall_rule_value(provenance.rule("-"))
         .message(format!("FORWARD denied {method} {host}:{port}{path}"))
         .status_detail(reason)
         .build()
@@ -2560,6 +2585,7 @@ fn build_connect_destination_deny_ocsf_event(
     host: &str,
     port: u16,
     actor: &Process,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let message = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2577,7 +2603,7 @@ fn build_connect_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint_addr(peer_addr.ip(), peer_addr.port())
         .actor_process(actor.clone())
-        .firewall_rule("-", "ssrf")
+        .firewall_rule_at_generation("-", "ssrf", policy_generation)
         .message(message)
         .status_detail(&denial.reason)
         .build()
@@ -2593,6 +2619,7 @@ fn build_forward_destination_deny_ocsf_event(
     path: &str,
     actor: &Process,
     policy: &str,
+    policy_generation: u64,
 ) -> openshell_ocsf::OcsfEvent {
     let detail = destination_denial_detail(denial.kind);
     let log_detail = if denial.kind == DestinationDenialKind::InternalAddress {
@@ -2614,7 +2641,7 @@ fn build_forward_destination_deny_ocsf_event(
         .dst_endpoint(Endpoint::from_domain(host, port))
         .src_endpoint(Endpoint::from_ip(peer_addr.ip(), peer_addr.port()))
         .actor_process(actor.clone())
-        .firewall_rule(policy, "ssrf")
+        .firewall_rule_at_generation(policy, "ssrf", policy_generation)
         .message(format!("FORWARD blocked: {log_detail} for {host}:{port}"))
         .status_detail(&denial.reason)
         .build()
@@ -2638,7 +2665,12 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     egress_emit!(build_connect_destination_deny_ocsf_event(
-        denial, peer_addr, host, port, actor,
+        denial,
+        peer_addr,
+        host,
+        port,
+        actor,
+        decision.policy_generation,
     ));
 
     emit_denial(
@@ -2690,10 +2722,18 @@ where
 {
     let detail = destination_denial_detail(denial.kind);
     let event = build_forward_destination_deny_ocsf_event(
-        denial, peer_addr, method, host, port, path, actor, policy,
+        denial,
+        peer_addr,
+        method,
+        host,
+        port,
+        path,
+        actor,
+        policy,
+        decision.policy_generation,
     );
     if let Some(correlation) = correlation {
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.reject_inspection(403, HttpOutcome::Denied, None);
         correlation.emit(event);
     } else {
         crate::telemetry::emit_decision([event], Some(connect_span));
@@ -3141,7 +3181,7 @@ async fn handle_mediated_connection(
             .dst_endpoint(Endpoint::from_domain(&host_lc, port))
             .src_endpoint_addr(workload_addr.ip(), workload_addr.port())
             .actor_process(actor.clone())
-            .firewall_rule("-", decision.engine)
+            .firewall_rule_value(decision.provenance().rule("-"))
             .message(format!("CONNECT denied {host_lc}:{port}"))
             .status_detail(&deny_reason)
             .build();
@@ -3170,21 +3210,24 @@ async fn handle_mediated_connection(
         return Ok(());
     }
 
-    let connect_generation_guard =
-        match relay::pin_policy_generation(&network_engine, decision.policy_generation) {
-            Ok(guard) => guard,
-            Err(error) => {
-                reject_stale_connect_policy(
-                    &mut client,
-                    &host_lc,
-                    port,
-                    activity_tx.as_ref(),
-                    error,
-                )
-                .await?;
-                return Ok(());
-            }
-        };
+    // Setup only: the relay chosen below pins its own guard, and pins provider
+    // credentials if it can inject them.
+    let connect_pin = relay::pin_policy_generation(&network_engine, &decision, None);
+    let connect_generation_guard = match connect_pin {
+        Ok(guard) => guard,
+        Err(error) => {
+            reject_stale_connect_policy(
+                &mut client,
+                &host_lc,
+                port,
+                activity_tx.as_ref(),
+                decision.provenance(),
+                error,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     // Resolve the route's TLS treatment up front. `query_tls_mode` reads only
     // the policy decision + host/port (no peeked bytes), so it is valid before
@@ -3210,26 +3253,24 @@ async fn handle_mediated_connection(
     let sandbox_entrypoint_pid = entrypoint_pid.load(Ordering::Acquire);
 
     if prevalidated_connector.is_none() {
-        let destination_result =
-            hydrate_destination_plan(&mut decision, *backend_host_gateway, *trusted_host_gateway)
-                .and_then(|()| {
-                    if let Some(destination) = mapped_transparent_destination {
-                        let plan = policy_dns
-                            .as_ref()
-                            .ok_or(MappingLookupError::Missing)
-                            .and_then(|service| {
-                                pinned_transparent_plan(service.store(), destination, &decision)
-                            })
-                            .map_err(|error| DestinationDenial {
-                                kind: DestinationDenialKind::DeclaredEndpoint,
-                                reason: format!(
-                                    "transparent destination mapping is unavailable: {error}"
-                                ),
-                            })?;
-                        decision.endpoint.destination = Some(plan);
+        let destination_result = async {
+            hydrate_destination_plan(&mut decision, *backend_host_gateway, *trusted_host_gateway)?;
+            if let Some(destination) = mapped_transparent_destination {
+                let plan = match policy_dns.as_ref() {
+                    Some(service) => {
+                        pinned_transparent_plan(service.as_ref(), destination, &decision).await
                     }
-                    Ok(())
-                });
+                    None => Err(MappingLookupError::Missing),
+                }
+                .map_err(|error| DestinationDenial {
+                    kind: DestinationDenialKind::DeclaredEndpoint,
+                    reason: format!("transparent destination mapping is unavailable: {error}"),
+                })?;
+                decision.endpoint.destination = Some(plan);
+            }
+            Ok::<(), DestinationDenial>(())
+        }
+        .await;
         match destination_result {
             Ok(()) => {}
             Err(denial) => {
@@ -3382,14 +3423,24 @@ async fn handle_mediated_connection(
         return Ok(());
     }
 
-    // CONNECT must use one policy generation from authorization through route
-    // materialization and relay startup.
+    // CONNECT must use one policy contract from authorization through route
+    // materialization and relay startup: a route hydrated after a reload that
+    // left the connection's contract intact is the decision's own route.
     let l7_route = decision.endpoint.l7_route.as_ref();
-    if let Err(error) =
-        relay::validate_route_generation(l7_route, connect_generation_guard.captured_generation())
-    {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+    if let Err(error) = relay::validate_route_generation(
+        l7_route,
+        decision.policy_generation,
+        &connect_generation_guard,
+    ) {
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.provenance(),
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3448,6 +3499,7 @@ async fn handle_mediated_connection(
             &host_lc,
             port,
             activity_tx.as_ref(),
+            decision.provenance(),
             miette::miette!(
                 "policy changed while CONNECT was dialing upstream \
                  [captured_generation:{} current_generation:{}]",
@@ -3469,8 +3521,15 @@ async fn handle_mediated_connection(
         }
     };
     if let Err(error) = connect_generation_guard.ensure_current() {
-        reject_stale_connect_policy(&mut client, &host_lc, port, activity_tx.as_ref(), error)
-            .await?;
+        reject_stale_connect_policy(
+            &mut client,
+            &host_lc,
+            port,
+            activity_tx.as_ref(),
+            decision.provenance(),
+            error,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3489,8 +3548,8 @@ async fn handle_mediated_connection(
         port,
         &actor,
         policy_str,
+        decision.provenance(),
         should_inspect_l7,
-        decision.engine,
     ));
     emit_connect_activity_if_l4_only(&activity_tx, l7_route);
 
@@ -3508,7 +3567,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3719,7 +3785,14 @@ async fn handle_mediated_connection(
         else {
             return Ok(());
         };
-        relay::relay_tcp(&mut client, &mut upstream, &generation_guard, &ctx).await?;
+        relay::relay_tcp(
+            &mut client,
+            &mut upstream,
+            &generation_guard,
+            &ctx,
+            decision.engine,
+        )
+        .await?;
     }
 
     Ok(())
@@ -4039,7 +4112,7 @@ fn authorize_egress_intent_inner(
         cmdline_paths: cmdline_paths.clone(),
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent: intent.clone(),
             action: authorization.action.clone(),
@@ -4087,7 +4160,7 @@ fn evaluate_endpoint_only_opa_inner(engine: &PolicyEngine, intent: EgressIntent)
         cmdline_paths: vec![],
     };
 
-    match engine.authorize_egress(&input) {
+    match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -4233,7 +4306,7 @@ fn authorize_supplied_identity_with_denial_inner(
         ancestors: ancestor_paths.clone(),
         cmdline_paths: identity.cmdline_paths.clone(),
     };
-    let decision = match engine.authorize_egress(&input) {
+    let decision = match metrics::authorize_egress(engine, &input) {
         Ok(authorization) => EgressDecision {
             intent,
             action: authorization.action.clone(),
@@ -4289,19 +4362,39 @@ fn authorize_egress_intent_inner(
     }
 }
 
-fn emit_l7_tunnel_close_after_policy_change(host: &str, port: u16, error: miette::Report) {
-    let event = NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
+/// `provenance` carries the last generation that authorized the connection.
+/// The L7 relay's stale-tunnel close event and the established relay's close
+/// event record the same value: an unrelated reload that re-validated the
+/// connection moves it forward.
+fn emit_l7_tunnel_close_after_policy_change(
+    host: &str,
+    port: u16,
+    provenance: DecisionProvenance,
+    error: miette::Report,
+) {
+    egress_emit!(build_l7_tunnel_close_after_policy_change_event(
+        host, port, provenance, &error,
+    ));
+}
+
+fn build_l7_tunnel_close_after_policy_change_event(
+    host: &str,
+    port: u16,
+    provenance: DecisionProvenance,
+    error: &miette::Report,
+) -> openshell_ocsf::OcsfEvent {
+    NetworkActivityBuilder::new(openshell_ocsf::ctx::ctx())
         .activity(ActivityId::Open)
         .action(ActionId::Denied)
         .disposition(DispositionId::Blocked)
         .severity(SeverityId::Medium)
         .status(StatusId::Failure)
         .dst_endpoint(Endpoint::from_domain(host, port))
+        .firewall_rule_value(provenance.rule("-"))
         .message(format!(
             "L7 tunnel closed before inspection because policy changed: {error}"
         ))
-        .build();
-    egress_emit!(event);
+        .build()
 }
 
 async fn reject_stale_connect_policy<C>(
@@ -4309,6 +4402,7 @@ async fn reject_stale_connect_policy<C>(
     host: &str,
     port: u16,
     activity_tx: Option<&ActivitySender>,
+    provenance: DecisionProvenance,
     error: miette::Report,
 ) -> Result<()>
 where
@@ -4320,7 +4414,7 @@ where
         error = %error,
         "CONNECT rejected because policy changed after L4 authorization"
     );
-    emit_l7_tunnel_close_after_policy_change(host, port, error);
+    emit_l7_tunnel_close_after_policy_change(host, port, provenance, error);
     emit_activity_simple(activity_tx, true, "policy_stale");
     respond(
         client,
@@ -4957,30 +5051,32 @@ async fn dial_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                if cfg.connect_by_hostname() {
-                    upstream_proxy::connect_via(
-                        endpoint,
-                        raw_host_lc,
-                        port,
-                        upstream_proxy::ConnectTarget::Hostname,
-                    )
-                    .await
-                } else {
-                    // Try every validated address in order, matching the
-                    // fallback the direct path's `TcpStream::connect` does.
-                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
-                }
+                metrics::connect(Route::Proxy, async {
+                    if cfg.connect_by_hostname() {
+                        upstream_proxy::connect_via(
+                            endpoint,
+                            raw_host_lc,
+                            port,
+                            upstream_proxy::ConnectTarget::Hostname,
+                        )
+                        .await
+                    } else {
+                        // Try every validated address in order, as on the direct path.
+                        upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                    }
+                })
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
+}
+
+async fn dial_direct(addrs: &[SocketAddr]) -> std::io::Result<upstream_proxy::PrefixedStream> {
+    metrics::connect(Route::Direct, connect_tcp_nodelay_best_effort(addrs))
+        .await
+        .map(upstream_proxy::PrefixedStream::without_prefix)
 }
 
 /// Dial a policy-DNS-correlated transparent TCP destination.
@@ -4999,18 +5095,16 @@ async fn dial_transparent_upstream(
     if let Some(cfg) = upstream_proxy.as_ref() {
         return match cfg.decision(host_lc, port, addrs) {
             upstream_proxy::ProxyDecision::Proxy(endpoint) => {
-                upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs).await
+                metrics::connect(
+                    Route::Proxy,
+                    upstream_proxy::connect_via_validated(endpoint, host_lc, port, addrs),
+                )
+                .await
             }
-            upstream_proxy::ProxyDecision::Direct(direct_addrs) => {
-                Ok(upstream_proxy::PrefixedStream::without_prefix(
-                    connect_tcp_nodelay_best_effort(&direct_addrs[..]).await?,
-                ))
-            }
+            upstream_proxy::ProxyDecision::Direct(direct_addrs) => dial_direct(&direct_addrs).await,
         };
     }
-    Ok(upstream_proxy::PrefixedStream::without_prefix(
-        connect_tcp_nodelay_best_effort(addrs).await?,
-    ))
+    dial_direct(addrs).await
 }
 
 /// Resolve a host:port using the supervisor resolver, then reject if any
@@ -5101,16 +5195,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
     let mut errors = Vec::new();
 
     for entry in raw {
-        // Try as CIDR first, then as bare IP (convert to /32 or /128)
-        let parsed = entry.parse::<ipnet::IpNet>().or_else(|_| {
-            entry
-                .parse::<IpAddr>()
-                .map(|ip| match ip {
-                    IpAddr::V4(v4) => ipnet::IpNet::V4(ipnet::Ipv4Net::from(v4)),
-                    IpAddr::V6(v6) => ipnet::IpNet::V6(ipnet::Ipv6Net::from(v6)),
-                })
-                .map_err(|_| ())
-        });
+        let parsed = openshell_core::net::parse_ip_net(entry);
 
         match parsed {
             Ok(n) => {
@@ -5144,7 +5229,7 @@ fn parse_allowed_ips(raw: &[String]) -> std::result::Result<Vec<ipnet::IpNet>, S
                 }
                 nets.push(n);
             }
-            Err(()) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
+            Err(_) => errors.push(format!("invalid CIDR/IP in allowed_ips: {entry}")),
         }
     }
 
@@ -5357,8 +5442,8 @@ fn prepare_forward_target(
         .as_deref()
         .filter(|query| !query.is_empty())
         .map_or_else(
-            || canonical.path.clone(),
-            |query| format!("{}?{query}", canonical.path),
+            || canonical.wire_path.clone(),
+            |query| format!("{}?{query}", canonical.wire_path),
         );
     Ok(PreparedForwardTarget {
         canonical_path: canonical.path,
@@ -5436,6 +5521,7 @@ fn canonicalize_forward_host_header(raw: &[u8], authority: &str) -> Result<Vec<u
 /// strips proxy hop-by-hop headers, injects `Connection: close` and `Via`.
 ///
 /// Returns the rewritten request bytes (headers + any overflow body bytes).
+#[cfg(test)]
 fn rewrite_forward_request(
     raw: &[u8],
     used: usize,
@@ -5443,13 +5529,31 @@ fn rewrite_forward_request(
     canonical_authority: &str,
     secret_resolver: Option<&SecretResolver>,
 ) -> Result<Vec<u8>, secrets::UnresolvedPlaceholderError> {
+    rewrite_forward_request_reported(raw, used, path, canonical_authority, secret_resolver)
+        .map(|(rewritten, _)| rewritten)
+}
+
+/// [`rewrite_forward_request`], also reporting the credential placements it
+/// substituted.
+fn rewrite_forward_request_reported(
+    raw: &[u8],
+    used: usize,
+    path: &str,
+    canonical_authority: &str,
+    secret_resolver: Option<&SecretResolver>,
+) -> Result<(Vec<u8>, secrets::CredentialSubstitutions), secrets::UnresolvedPlaceholderError> {
     let header_end = raw[..used]
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(used, |p| p + 4);
     let websocket_upgrade = crate::l7::rest::request_is_websocket_upgrade(&raw[..header_end]);
+    let mut substitutions = secrets::CredentialSubstitutions::default();
     let upstream_path = match secret_resolver {
-        Some(resolver) => secrets::rewrite_target_for_eval(path, resolver)?.resolved,
+        Some(resolver) => {
+            let target = secrets::rewrite_target_for_eval(path, resolver)?;
+            substitutions.merge(target.substitutions);
+            target.resolved
+        }
         None => path.to_string(),
     };
 
@@ -5519,7 +5623,12 @@ fn rewrite_forward_request(
         }
 
         let rewritten_line = match secret_resolver {
-            Some(resolver) => rewrite_header_line_checked(line, resolver)?,
+            Some(resolver) => {
+                let (rewritten, line_substitutions) =
+                    secrets::rewrite_header_line_reported(line, resolver)?;
+                substitutions.merge(line_substitutions);
+                rewritten
+            }
             None => line.to_string(),
         };
 
@@ -5570,7 +5679,7 @@ fn rewrite_forward_request(
         return Err(secrets::UnresolvedPlaceholderError::unavailable("header"));
     }
 
-    Ok(output)
+    Ok((output, substitutions))
 }
 
 fn initial_forward_body_prefix_len(header_str: &str, overflow: &[u8]) -> usize {
@@ -5626,7 +5735,9 @@ fn complete_chunked_body_prefix_len(bytes: &[u8]) -> Option<usize> {
 }
 
 struct ForwardRelayOptions<'a> {
+    propagation: crate::l7::UpstreamPropagation,
     body_classifier: Option<&'a secrets::body::BodyCredentialClassifier>,
+    graphql_post_policy: Option<&'a str>,
     generation_guard: &'a PolicyGenerationGuard,
     credential_generation: Option<crate::l7::rest::CredentialGenerationGuard<'a>>,
     websocket_extensions: crate::l7::rest::WebSocketExtensionMode,
@@ -5690,12 +5801,14 @@ where
             request_id: None,
             resolver: options.secret_resolver,
             body_classifier: options.body_classifier,
+            graphql_post_policy: options.graphql_post_policy,
             mcp_request_validation: None,
             credential_generation: options.credential_generation,
             generation_guard: Some(options.generation_guard),
             websocket_extensions: options.websocket_extensions,
             request_body_credential_rewrite: options.request_body_credential_rewrite,
             deny_uninspected_credentials: options.deny_uninspected_credentials,
+            propagation: options.propagation,
             identity_response_coding: false,
             credential_signing: options.credential_signing,
             signing_service: options.signing_service,
@@ -5713,6 +5826,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn inject_token_grant_for_forward_request(
     method: &str,
+    policy_path: &str,
     upstream_target: &str,
     forward_request_bytes: Vec<u8>,
     l7_ctx: &mut crate::l7::relay::L7EvalContext,
@@ -5721,18 +5835,17 @@ async fn inject_token_grant_for_forward_request(
     observation_context: Option<&EndpointObservationContext>,
     correlation: Option<&crate::l7::correlation::RequestCorrelation>,
 ) -> Result<Vec<u8>> {
-    let (path, _) = crate::l7::rest::parse_target_query(upstream_target)?;
     let request = if correlation.is_some() {
         crate::l7::rest::request_from_buffered_http(
             method,
-            path,
+            policy_path,
             upstream_target,
             forward_request_bytes,
         )?
     } else {
         crate::l7::rest::request_from_buffered_http_unprotected(
             method,
-            path,
+            policy_path,
             upstream_target,
             forward_request_bytes,
         )?
@@ -6017,7 +6130,7 @@ async fn handle_forward_proxy_inner(
                     &telemetry_path,
                     &actor,
                     reason,
-                    decision.engine,
+                    decision.provenance(),
                 )],
                 Some(&connect_span),
             );
@@ -6057,10 +6170,14 @@ async fn handle_forward_proxy_inner(
         "Forward proxy L4 policy decision"
     );
     let sandbox_entrypoint_pid = entrypoint_pid.load(Ordering::Acquire);
-    let forward_generation_guard = match relay::pin_policy_generation(
-        &network_engine,
-        decision.policy_generation,
-    ) {
+    // Track before pinning so the guard and the request context share one
+    // credential use record (`http_context` keeps an existing marker).
+    let provider_credentials = provider_credentials
+        .as_ref()
+        .map(ProviderCredentialState::with_use_tracking);
+    let forward_credentials = provider_credentials.as_ref();
+    let forward_pin = relay::pin_policy_generation(&network_engine, &decision, forward_credentials);
+    let forward_generation_guard = match forward_pin {
         Ok(guard) => guard,
         Err(e) => {
             warn!(
@@ -6071,7 +6188,7 @@ async fn handle_forward_proxy_inner(
                 error = %e,
                 "Forward proxy rejected request because policy generation changed after L4 decision"
             );
-            emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+            emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
             emit_activity_simple(activity_tx, true, "policy_stale");
             respond(
                 client,
@@ -6105,6 +6222,7 @@ async fn handle_forward_proxy_inner(
     let mut forward_upgrade_query_params = std::collections::HashMap::new();
     let mut forward_websocket_request =
         crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
+    let mut propagation = crate::l7::UpstreamPropagation::default();
     let mut request_body_credential_rewrite = false;
     let mut deny_uninspected_credentials = false;
     let mut l7_activity_pending = false;
@@ -6221,6 +6339,7 @@ async fn handle_forward_proxy_inner(
             emit_l7_tunnel_close_after_policy_change(
                 &host_lc,
                 port,
+                decision.provenance(),
                 miette::miette!(
                     "policy changed before forward L7 evaluation [expected_generation:{} current_generation:{}]",
                     forward_generation_guard.captured_generation(),
@@ -6228,24 +6347,20 @@ async fn handle_forward_proxy_inner(
                 ),
             );
             emit_activity_simple(activity_tx, true, "policy_stale");
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
-            respond(
+            return reject_forward_policy_reload(
                 client,
-                &build_json_error_response_with_request_id(
-                    403,
-                    "Forbidden",
-                    "policy_denied",
-                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                    receipt_id,
-                ),
+                request_correlation,
+                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
             )
-            .await?;
-            return Ok(());
+            .await;
         }
-        let tunnel_engine = match relay::pin_l7_evaluator(
+        let tunnel_pin = relay::pin_l7_evaluator(
             &network_engine,
+            &decision,
             route.l7_policy_generation,
-        ) {
+            l7_ctx.provider_credentials.as_ref(),
+        );
+        let tunnel_engine = match tunnel_pin {
             Ok(engine) => engine,
             Err(e) => {
                 warn!(
@@ -6256,28 +6371,19 @@ async fn handle_forward_proxy_inner(
                     error = %e,
                     "Forward proxy rejected request because L7 tunnel engine could not be cloned"
                 );
-                emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+                emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
                 emit_activity_simple(activity_tx, true, "policy_stale");
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
-                respond(
+                return reject_forward_policy_reload(
                     client,
-                    &build_json_error_response_with_request_id(
-                        403,
-                        "Forbidden",
-                        "policy_denied",
-                        &format!(
-                            "{method} {host_lc}:{port}{telemetry_path} not permitted by policy"
-                        ),
-                        receipt_id,
-                    ),
+                    request_correlation,
+                    &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
                 )
-                .await?;
-                return Ok(());
+                .await;
             }
         };
 
         let Ok(redacted_path) = secrets::redact_target_for_policy(&path) else {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 400,
                 HttpOutcome::PlatformError,
                 Some("invalid_credential_placeholder"),
@@ -6296,7 +6402,7 @@ async fn handle_forward_proxy_inner(
             return Ok(());
         };
         let Some(l7_config) = select_l7_config_for_path(&route.configs, &redacted_path) else {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             emit_activity_simple(activity_tx, true, "l7_policy");
             respond(
                 client,
@@ -6320,6 +6426,7 @@ async fn handle_forward_proxy_inner(
             None,
             Some(&forward_generation_guard),
         );
+        correlation.inspection(|timer| timer.select_inspector(l7_config.config.protocol));
         // `canonicalize_options` was built before the matching config was
         // known, so `allow_encoded_slash` was taken permissively across every
         // config on this route. Re-check it against the config that actually
@@ -6330,7 +6437,7 @@ async fn handle_forward_proxy_inner(
         if !l7_config.config.allow_encoded_slash
             && crate::l7::path::canonical_path_has_encoded_slash(&path)
         {
-            correlation.record_rejection(400, HttpOutcome::Denied, None);
+            correlation.reject_inspection(400, HttpOutcome::Denied, None);
             correlation.emit(build_forward_l7_parse_rejection_ocsf_event(
                 workload_addr,
                 method,
@@ -6361,7 +6468,7 @@ async fn handle_forward_proxy_inner(
             &forward_request_bytes,
             l7_config.config.protocol,
         ) {
-            correlation.record_rejection(403, HttpOutcome::Denied, None);
+            correlation.reject_inspection(403, HttpOutcome::Denied, None);
             if let Some(observer) = endpoint_observer.as_ref() {
                 observer.observe(EndpointResult::PolicyDenied);
             }
@@ -6413,6 +6520,7 @@ async fn handle_forward_proxy_inner(
         forward_websocket_request =
             crate::l7::rest::request_is_websocket_upgrade(&forward_request_bytes);
         websocket_extensions = crate::l7::relay::websocket_extension_mode(&l7_config.config, false);
+        propagation = l7_config.config.propagation;
         request_body_credential_rewrite = l7_config.config.protocol == crate::l7::L7Protocol::Rest
             && l7_config.config.request_body_credential_rewrite;
         deny_uninspected_credentials = l7_config
@@ -6445,7 +6553,7 @@ async fn handle_forward_proxy_inner(
             {
                 Ok(info) => info,
                 Err(e) => {
-                    correlation.record_rejection(400, HttpOutcome::Denied, None);
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
                     let event = build_forward_rejection_event(
                         &host_lc,
                         port,
@@ -6487,44 +6595,38 @@ async fn handle_forward_proxy_inner(
                 raw_header: forward_request_bytes,
                 body_length,
             };
-            let info = if crate::l7::jsonrpc::jsonrpc_receive_stream_request(&jsonrpc_request) {
-                crate::l7::jsonrpc::JsonRpcRequestInfo::receive_stream()
-            } else {
-                let body = match crate::l7::http::read_body_for_inspection(
-                    client,
-                    &mut jsonrpc_request,
-                    l7_config.config.json_rpc_max_body_bytes,
-                )
-                .await
-                {
-                    Ok(body) => body,
-                    Err(e) => {
-                        correlation.record_rejection(400, HttpOutcome::Denied, None);
-                        let event = build_forward_rejection_event(
-                            &host_lc,
-                            port,
-                            format!("FORWARD_JSONRPC_L7 request rejected: {e}"),
-                        );
-                        correlation.emit(event);
-                        emit_activity_simple(activity_tx, true, "l7_parse_rejection");
-                        respond(
-                            client,
-                            &build_json_error_response_with_request_id(
-                                400,
-                                "Bad Request",
-                                "invalid_jsonrpc_request",
-                                &format!("JSON-RPC request rejected before policy evaluation: {e}"),
-                                receipt_id,
-                            ),
-                        )
-                        .await?;
-                        return Ok(());
-                    }
-                };
-                crate::l7::jsonrpc::parse_jsonrpc_body_with_options(
-                    &body,
-                    crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(&l7_config.config),
-                )
+            let info = match crate::l7::jsonrpc::inspect_jsonrpc_request(
+                client,
+                &mut jsonrpc_request,
+                l7_config.config.json_rpc_max_body_bytes,
+                crate::l7::jsonrpc::JsonRpcInspectionOptions::for_config(&l7_config.config),
+                |update| correlation.inspection(update),
+            )
+            .await
+            {
+                Ok(info) => info,
+                Err(e) => {
+                    correlation.reject_inspection(400, HttpOutcome::Denied, None);
+                    let event = build_forward_rejection_event(
+                        &host_lc,
+                        port,
+                        format!("FORWARD_JSONRPC_L7 request rejected: {e}"),
+                    );
+                    correlation.emit(event);
+                    emit_activity_simple(activity_tx, true, "l7_parse_rejection");
+                    respond(
+                        client,
+                        &build_json_error_response_with_request_id(
+                            400,
+                            "Bad Request",
+                            "invalid_jsonrpc_request",
+                            &format!("JSON-RPC request rejected before policy evaluation: {e}"),
+                            receipt_id,
+                        ),
+                    )
+                    .await?;
+                    return Ok(());
+                }
             };
             // Policy evaluation must use the selected revision's inspection,
             // including method classification, just as the CONNECT relays do.
@@ -6559,7 +6661,7 @@ async fn handle_forward_proxy_inner(
             crate::l7::relay::l7_request_hard_deny_reason(l7_config.config.protocol, &request_info);
         let force_deny = hard_deny_reason.is_some();
         let mut evaluation_error = None;
-        let (allowed, reason) = hard_deny_reason.map_or_else(
+        let l7_decision = hard_deny_reason.map_or_else(
             || {
                 let evaluation = correlation.run_stage_sync(
                     RequestStage::PolicyEvaluate,
@@ -6580,11 +6682,16 @@ async fn handle_forward_proxy_inner(
                         l7_config.config.enforcement,
                         &e.to_string(),
                     ));
-                    (false, format!("L7 evaluation error: {e}"))
+                    crate::l7::L7Decision::deny(format!("L7 evaluation error: {e}"), Vec::new())
                 })
             },
-            |reason| (false, reason),
+            |reason| crate::l7::L7Decision::deny(reason, Vec::new()),
         );
+        let crate::l7::L7Decision {
+            allowed,
+            ref reason,
+            ..
+        } = l7_decision;
 
         let decision_str = match (allowed, l7_config.config.enforcement) {
             (_, _) if force_deny => "deny",
@@ -6633,11 +6740,11 @@ async fn handle_forward_proxy_inner(
                         &endpoint,
                         jsonrpc_info,
                         tunnel_engine.captured_generation(),
-                        &reason,
+                        reason,
                     )
                 },
             );
-            let event = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
+            let builder = HttpActivityBuilder::new(openshell_ocsf::ctx::ctx())
                 .activity(ActivityId::Other)
                 .action(action_id)
                 .disposition(disposition_id)
@@ -6649,9 +6756,14 @@ async fn handle_forward_proxy_inner(
                 .dst_endpoint(Endpoint::from_domain(&host_lc, port))
                 .src_endpoint(Endpoint::from_ip(workload_addr.ip(), workload_addr.port()))
                 .actor_process(actor.clone())
-                .firewall_rule(policy_str, engine_type)
-                .message(log_message)
-                .build();
+                .message(log_message);
+            let event = crate::l7::with_request_decision(
+                builder,
+                &l7_decision,
+                crate::l7::request_rule(&l7_decision, engine_type)
+                    .with_policy_generation(tunnel_engine.captured_generation()),
+            )
+            .build();
             emit_forward_l7_decision(event, evaluation_error, &connect_span, request_correlation);
         }
 
@@ -6659,6 +6771,7 @@ async fn handle_forward_proxy_inner(
             || (!allowed && l7_config.config.enforcement == crate::l7::EnforcementMode::Enforce);
 
         if effectively_denied {
+            correlation.finish_inspection(Outcome::Denied);
             correlation.record_outcome(HttpOutcome::Denied);
             correlation.record_response_status(403);
             emit_activity_simple(activity_tx, true, "l7_policy");
@@ -6668,7 +6781,7 @@ async fn handle_forward_proxy_inner(
                 port,
                 &binary_str,
                 &decision,
-                &reason,
+                reason,
                 "forward-l7-deny",
             );
             respond(
@@ -6734,6 +6847,7 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::resolve_span(&connect_span)
     };
+    correlation.inspection(Timer::pause);
     let resolved = validate_destination(DestinationRequest {
         host: &raw_host,
         port,
@@ -6742,6 +6856,7 @@ async fn handle_forward_proxy_inner(
     })
     .instrument(resolve_span.clone())
     .await;
+    correlation.inspection(Timer::resume);
     if inspected {
         if resolved.is_err() {
             egress::mark_error(&resolve_span);
@@ -6786,21 +6901,14 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         emit_activity_simple(activity_tx, true, "policy_stale");
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let middleware_path = path.split_once('?').map_or(path.as_str(), |(path, _)| path);
@@ -6809,23 +6917,17 @@ async fn handle_forward_proxy_inner(
         emit_l7_tunnel_close_after_policy_change(
             &host_lc,
             port,
+            decision.provenance(),
             miette::miette!(
                 "policy changed before forward middleware evaluation [expected_generation:{middleware_expected_generation} current_generation:{generation}]",
             ),
         );
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     let request_id = correlation.request_id().to_string();
     let websocket_chain = forward_websocket_request.then(|| chain.clone());
@@ -6873,7 +6975,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::RequestTimeout => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     408,
                     HttpOutcome::PlatformError,
                     Some("request_timeout"),
@@ -6889,17 +6991,13 @@ async fn handle_forward_proxy_inner(
                 crate::l7::middleware::close_after_early_response(client).await?;
                 return Ok(());
             }
-            crate::l7::middleware::MiddlewareApplyResult::Denied { denial, failure } => {
+            crate::l7::middleware::MiddlewareApplyResult::Denied {
+                denial,
+                failure,
+                failure_kind,
+            } => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
-                    403,
-                    if denial.is_some() {
-                        HttpOutcome::Denied
-                    } else {
-                        HttpOutcome::PlatformError
-                    },
-                    denial.is_none().then_some("request_middleware_failed"),
-                );
+                correlation.reject_request_middleware(denial.is_some(), failure_kind);
                 let response = denial.as_ref().map_or_else(
                     || {
                         build_middleware_failure_response(
@@ -6918,7 +7016,7 @@ async fn handle_forward_proxy_inner(
             }
             crate::l7::middleware::MiddlewareApplyResult::AdmissionExhausted => {
                 emit_activity_simple(activity_tx, true, "middleware");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     503,
                     HttpOutcome::PlatformError,
                     Some("middleware_admission_exhausted"),
@@ -6963,7 +7061,7 @@ async fn handle_forward_proxy_inner(
             Ok(preflight) => preflight,
             Err(error) => {
                 warn!(error = %error, "Plaintext WebSocket middleware preflight failed");
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     502,
                     HttpOutcome::PlatformError,
                     Some("websocket_preflight_failed"),
@@ -6984,7 +7082,7 @@ async fn handle_forward_proxy_inner(
         };
         crate::l7::middleware::emit_websocket_preflight_events(&l7_ctx, &preflight);
         if preflight.terminal_reason.is_some() {
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 403,
                 if preflight.denial.is_some() {
                     HttpOutcome::Denied
@@ -7013,6 +7111,7 @@ async fn handle_forward_proxy_inner(
     }
     forward_request_bytes = match inject_token_grant_for_forward_request(
         method,
+        middleware_path,
         &upstream_target,
         forward_request_bytes,
         &mut l7_ctx,
@@ -7034,7 +7133,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             let refusal =
                 e.downcast_ref::<crate::l7::token_grant_injection::TokenGrantInjectionError>();
-            correlation.record_rejection(
+            correlation.reject_inspection(
                 502,
                 HttpOutcome::PlatformError,
                 Some("token_grant_failed"),
@@ -7077,12 +7176,11 @@ async fn handle_forward_proxy_inner(
     // asynchronous admission step. Holding an endpoint-scoped resolver across
     // middleware or token-grant awaits would let a revoked generation reach
     // the upstream.
-    let credential_stage =
-        if l7_ctx.provider_credentials.is_some() || l7_ctx.secret_resolver.is_some() {
-            correlation.stage(RequestStage::CredentialPrepare)
-        } else {
-            tracing::Span::none()
-        };
+    let credential_stage = CredentialStage::open(Some(&correlation).filter(|_| {
+        l7_ctx.provider_credentials.is_some()
+            || l7_ctx.secret_resolver.is_some()
+            || secrets::contains_reserved_credential_marker_bytes(&forward_request_bytes)
+    }));
     let endpoint_credentials = credential_stage.in_scope(|| {
         if forward_l7_reeval.is_some() {
             ForwardEndpointCredentials {
@@ -7111,20 +7209,18 @@ async fn handle_forward_proxy_inner(
         ),
         _ => None,
     };
-    if let Some(guard) = credential_generation {
-        guard.ensure_current().inspect_err(|_| {
-            egress::mark_error(&credential_stage);
-            credential_stage.record(
-                "openshell.request.failure_reason",
-                "credential_generation_stale",
-            );
-            correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
-        })?;
+    if let Some(guard) = credential_generation
+        && let Err(error) = guard.ensure_current()
+    {
+        credential_stage.finish(&CredentialPreparation::Stale);
+        correlation.finish_inspection(Outcome::Cancelled);
+        correlation.record_failure(HttpOutcome::PlatformError, "credential_generation_stale");
+        return Err(error);
     }
 
     // 9. Rewrite request and forward to upstream
     let rewrite = credential_stage.in_scope(|| {
-        rewrite_forward_request(
+        rewrite_forward_request_reported(
             &forward_request_bytes,
             forward_request_bytes.len(),
             &upstream_target,
@@ -7132,18 +7228,11 @@ async fn handle_forward_proxy_inner(
             secret_resolver.as_deref(),
         )
     });
-    if rewrite.is_err() {
-        egress::mark_error(&credential_stage);
-        credential_stage.record(
-            "openshell.request.failure_reason",
-            "credential_resolution_refused",
-        );
-    } else {
-        credential_stage.record("otel.status_code", "OK");
-    }
-    drop(credential_stage);
+    credential_stage.finish(&CredentialPreparation::from_static_rewrite(
+        rewrite.as_ref().map(|(_, substitutions)| *substitutions),
+    ));
     let rewritten = match rewrite {
-        Ok(bytes) => bytes,
+        Ok((bytes, _)) => bytes,
         Err(e) => {
             warn!(
                 dst_host = %host_lc,
@@ -7168,7 +7257,7 @@ async fn handle_forward_proxy_inner(
                 .await?;
                 client.shutdown().await.into_diagnostic()?;
             } else if e.is_endpoint_mismatch() {
-                correlation.record_rejection(403, HttpOutcome::Denied, None);
+                correlation.reject_inspection(403, HttpOutcome::Denied, None);
                 if let Some(observer) = endpoint_observer.as_ref() {
                     observer.observe_credential_failure(true);
                 }
@@ -7203,7 +7292,7 @@ async fn handle_forward_proxy_inner(
                 })
                 .await;
             } else {
-                correlation.record_rejection(
+                correlation.reject_inspection(
                     500,
                     HttpOutcome::PlatformError,
                     Some("credential_injection_failed"),
@@ -7267,25 +7356,18 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed before relay"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{telemetry_path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
     // Plain-HTTP requests dial the destination directly: only TLS (CONNECT)
     // tunnels chain through the corporate proxy, since plain-HTTP forwarding
@@ -7297,7 +7379,11 @@ async fn handle_forward_proxy_inner(
     } else {
         egress::dial_span(&connect_span)
     };
-    let dial_result = connector.connect().instrument(dial_span.clone()).await;
+    correlation.inspection(Timer::pause);
+    let dial_result = metrics::connect(Route::Direct, connector.connect())
+        .instrument(dial_span.clone())
+        .await;
+    correlation.inspection(Timer::resume);
     let mut upstream = match dial_result {
         Ok(s) => {
             if inspected {
@@ -7308,6 +7394,7 @@ async fn handle_forward_proxy_inner(
         Err(e) => {
             egress::mark_error(&dial_span);
             if inspected {
+                correlation.finish_inspection(Outcome::from_io(&e));
                 dial_span.record(
                     "openshell.request.failure_reason",
                     "upstream_connect_failed",
@@ -7363,25 +7450,18 @@ async fn handle_forward_proxy_inner(
             error = %e,
             "Forward proxy rejected request because policy changed during upstream connect"
         );
-        emit_l7_tunnel_close_after_policy_change(&host_lc, port, e);
+        emit_l7_tunnel_close_after_policy_change(&host_lc, port, decision.provenance(), e);
         if let Some(session) = middleware_session.take() {
             session
                 .end(openshell_core::proto::MiddlewareSessionEndReason::PolicyReload)
                 .await;
         }
-        correlation.record_rejection(403, HttpOutcome::Denied, None);
-        respond(
+        return reject_forward_policy_reload(
             client,
-            &build_json_error_response_with_request_id(
-                403,
-                "Forbidden",
-                "policy_denied",
-                &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
-                receipt_id,
-            ),
+            request_correlation,
+            &format!("{method} {host_lc}:{port}{path} not permitted by policy"),
         )
-        .await?;
-        return Ok(());
+        .await;
     }
 
     let credential_signing = forward_upgrade_config
@@ -7402,6 +7482,12 @@ async fn handle_forward_proxy_inner(
         client,
         &mut upstream,
         ForwardRelayOptions {
+            propagation,
+            graphql_post_policy: (method.eq_ignore_ascii_case("POST")
+                && forward_upgrade_config
+                    .as_ref()
+                    .is_some_and(|config| config.protocol == crate::l7::L7Protocol::Graphql))
+            .then_some(l7_ctx.policy_name.as_str()),
             generation_guard: &forward_generation_guard,
             credential_generation,
             websocket_extensions,
@@ -7511,7 +7597,7 @@ async fn handle_forward_proxy_inner(
         &telemetry_path,
         &actor,
         policy_str,
-        network_engine.label(),
+        decision.provenance(),
     ));
     emit_forward_success_activity(activity_tx, l7_activity_pending);
 
@@ -7627,6 +7713,29 @@ async fn respond(client: &mut (impl TokioAsyncWrite + Unpin), bytes: &[u8]) -> R
     client.write_all(bytes).await.into_diagnostic()?;
     client.flush().await.into_diagnostic()?;
     Ok(())
+}
+
+async fn reject_forward_policy_reload(
+    client: &mut (impl TokioAsyncWrite + Unpin),
+    correlation: Option<&crate::l7::correlation::RequestCorrelation>,
+    detail: &str,
+) -> Result<()> {
+    let receipt_id = correlation.map(|correlation| {
+        correlation.finish_inspection(Outcome::Cancelled);
+        correlation.record_rejection(403, HttpOutcome::Denied, None);
+        correlation.request_id()
+    });
+    respond(
+        client,
+        &build_json_error_response_with_request_id(
+            403,
+            "Forbidden",
+            "policy_denied",
+            detail,
+            receipt_id,
+        ),
+    )
+    .await
 }
 
 /// Build an HTTP error response with a JSON body.
@@ -7913,6 +8022,7 @@ fn is_benign_relay_error(err: &miette::Report) -> bool {
 mod tests {
     mod destination_policy;
     mod ipv4_mapped;
+    mod request_attribution;
     mod request_trace;
 
     #[test]
@@ -8066,8 +8176,8 @@ process:
             443,
             &decision.actor_process(),
             "api",
+            decision.provenance(),
             false,
-            "opa",
         );
 
         let json = serde_json::to_value(&event).unwrap();
@@ -8513,8 +8623,6 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
     fn publish_mapping(
         store: &ResolvedEndpointStore,
         name: &str,
-        policy_name: &str,
-        port: u16,
         generation: u64,
     ) -> crate::policy_dns::ResolvedEndpointRecord {
         store
@@ -8522,22 +8630,9 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 crate::policy_dns::PublishRequest {
                     normalized_name: crate::policy_dns::NormalizedName::parse(name).unwrap(),
                     family: crate::policy_dns::AddressFamily::Ipv4,
-                    allocation_identity: [1; 32],
                     policy_generation: generation,
                     ttl: std::time::Duration::from_secs(30),
-                    eligible_ports: std::collections::BTreeSet::from([port]),
-                    contracts: vec![crate::policy_dns::ResolvedPortContract {
-                        endpoint_id: PolicyEndpointId {
-                            policy_name: policy_name.to_string(),
-                            endpoint_index: 0,
-                        },
-                        port,
-                        destination_plan: DestinationValidationPlan {
-                            address_authorization:
-                                destination::AddressAuthorization::ExactDeclaredHost,
-                        },
-                        pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
-                    }],
+                    pinned_addresses: vec!["203.0.113.8".parse().unwrap()],
                 },
                 generation,
                 std::time::Instant::now(),
@@ -8777,13 +8872,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
             .unwrap(),
         ));
         let store = policy_dns_test_store();
-        let record = publish_mapping(
-            &store,
-            "db.example",
-            "database",
-            5432,
-            engine.current_generation(),
-        );
+        let record = publish_mapping(&store, "db.example", engine.current_generation());
         let (open, completion) = staged_curl_open(
             SocketAddr::new(record.synthetic_address, 5432),
             engine.current_generation(),
@@ -8942,18 +9031,8 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
         })
         .await
         .expect("dispatch did not complete");
-        let fresh = store
-            .lookup(
-                answer.address,
-                port,
-                answer.policy_generation,
-                Instant::now(),
-            )
-            .unwrap();
-        assert_eq!(
-            fresh.record.contracts[0].pinned_addresses,
-            [IpAddr::from(fresh_ip)]
-        );
+        let fresh = store.lookup(answer.address, port, Instant::now()).unwrap();
+        assert_eq!(fresh.record.pinned_addresses, [IpAddr::from(fresh_ip)]);
         assert_ne!(fresh.record.mapping_id, answer.mapping_id);
         dns_task.await.unwrap();
     }
@@ -8981,8 +9060,9 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
                 "host: '*.service.example'",
                 "host: db.service.example, advisor_proposed: true",
             ] {
-                // No contract for the caller, mixed pins in its contract, a
-                // compatible union, explicit narrow permission, and no usable pin.
+                // Only a private pin, mixed pins, two public pins, explicit
+                // narrow permission, a private pin again, and a caller that is
+                // also the exact-host binary.
                 for case in 0..6 {
                     let allowed_ips = if case == 3 {
                         format!(", allowed_ips: ['{private}']")
@@ -8999,7 +9079,7 @@ process: { run_as_user: sandbox, run_as_group: sandbox }
 network_policies:
   other_binary:
     name: other_binary
-    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp }}]
+    endpoints: [{{ host: db.service.example, port: 5432, protocol: tcp{allowed_ips} }}]
     binaries: [{{ path: {other_binary} }}]
   caller:
     name: caller
@@ -9020,35 +9100,13 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                         .unwrap(),
                     );
                     let store = policy_dns_test_store();
-                    let contract = |policy_name: &str, endpoint_index, addresses: Vec<IpAddr>| {
-                        crate::policy_dns::ResolvedPortContract {
-                            endpoint_id: PolicyEndpointId {
-                                policy_name: policy_name.to_string(),
-                                endpoint_index,
-                            },
-                            port: 5432,
-                            destination_plan: DestinationValidationPlan {
-                                address_authorization:
-                                    destination::AddressAuthorization::ExactDeclaredHost,
-                            },
-                            pinned_addresses: addresses,
-                        }
+                    // The mapping pins every address some endpoint of the
+                    // name permitted; the caller's own rules select from them.
+                    let pinned_addresses = match case {
+                        0 | 4 => vec![private],
+                        2 => vec![private, public, second_public],
+                        _ => vec![private, public],
                     };
-                    let mut contracts = vec![contract("other_binary", 0, vec![private])];
-                    if case != 0 {
-                        contracts.push(contract(
-                            "caller",
-                            0,
-                            if case == 4 {
-                                vec![private]
-                            } else {
-                                vec![private, public]
-                            },
-                        ));
-                    }
-                    if case == 2 {
-                        contracts.push(contract("caller", 1, vec![second_public]));
-                    }
                     let record = store
                         .publish(
                             crate::policy_dns::PublishRequest {
@@ -9057,11 +9115,9 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
                                 )
                                 .unwrap(),
                                 family,
-                                allocation_identity: [1; 32],
                                 policy_generation: engine.current_generation(),
                                 ttl: std::time::Duration::from_secs(30),
-                                eligible_ports: std::collections::BTreeSet::from([5432]),
-                                contracts,
+                                pinned_addresses,
                             },
                             engine.current_generation(),
                             std::time::Instant::now(),
@@ -9201,13 +9257,7 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         // The same policy admits curl to pypi.org:80 through a mapping with
         // an endpoint contract.
         let mapped_store = policy_dns_test_store();
-        let mapped = publish_mapping(
-            &mapped_store,
-            "pypi.org",
-            "pypi",
-            80,
-            engine.current_generation(),
-        );
+        let mapped = publish_mapping(&mapped_store, "pypi.org", engine.current_generation());
         assert_eq!(
             preauthorize(mapped_store, SocketAddr::new(mapped.synthetic_address, 80)).await,
             (true, TcpOpenDecision::RelayReady)
@@ -9233,10 +9283,13 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         );
     }
 
-    #[test]
-    fn pinned_plan_requires_the_mapping_of_the_deciding_generation() {
+    /// The pinned plan uses only the mapping's addresses, whichever policy
+    /// generation decided the connection, and does not resolve a live mapping
+    /// again.
+    #[tokio::test]
+    async fn pinned_plan_uses_only_the_mapping_whichever_generation_decided() {
         let opa = Arc::new(
-            OpaEngine::from_strings(
+            native_identity_engine(
                 include_str!("../data/sandbox-policy.rego"),
                 &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
             )
@@ -9244,13 +9297,8 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         );
         let engine = PolicyEngine::from(Arc::clone(&opa));
         let store = policy_dns_test_store();
-        let mapped = publish_mapping(
-            &store,
-            "db.example",
-            "database",
-            5432,
-            engine.current_generation(),
-        );
+        let dns = policy_dns_test_service(&store, &engine);
+        let mapped = publish_mapping(&store, "db.example", engine.current_generation());
         let observed = publish_observation(&store, "pypi.org", engine.current_generation());
         let (open, _) = staged_curl_open(
             SocketAddr::new(mapped.synthetic_address, 5432),
@@ -9267,16 +9315,24 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             decision
         };
         let mapped_destination = SocketAddr::new(mapped.synthetic_address, 5432);
+        let pinned = DestinationValidationPlan {
+            address_authorization: destination::AddressAuthorization::PinnedResolved(vec![
+                "203.0.113.8".parse().unwrap(),
+            ]),
+        };
 
-        pinned_transparent_plan(&store, mapped_destination, &decide("db.example", 5432))
-            .expect("the deciding generation pins its addresses");
+        assert_eq!(
+            pinned_transparent_plan(&dns, mapped_destination, &decide("db.example", 5432)).await,
+            Ok(pinned.clone())
+        );
         assert!(matches!(
             pinned_transparent_plan(
-                &store,
+                &dns,
                 SocketAddr::new(observed.synthetic_address, 80),
                 &decide("pypi.org", 80),
-            ),
-            Err(MappingLookupError::PortMismatch)
+            )
+            .await,
+            Err(MappingLookupError::EndpointMismatch)
         ));
 
         // A reload between DNS correlation and authorization yields a decision
@@ -9288,11 +9344,964 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
         )
         .unwrap();
         let reloaded = decide("db.example", 5432);
+        assert!(reloaded.policy_generation > mapped.policy_generation);
         assert!(matches!(reloaded.action, NetworkAction::Allow { .. }));
+        assert_eq!(
+            pinned_transparent_plan(&dns, mapped_destination, &reloaded).await,
+            Ok(pinned)
+        );
+    }
+
+    /// Whether a staged curl open to `destination` is admitted, and the
+    /// decision sent back to the capture socket.
+    async fn admit_staged(
+        store: &Arc<ResolvedEndpointStore>,
+        engine: &Arc<OpaEngine>,
+        destination: SocketAddr,
+    ) -> (bool, TcpOpenDecision) {
+        let (open, completion) = staged_curl_open(destination, engine.current_generation());
+        let admitted = preauthorize_transparent_open(
+            open,
+            Some(&policy_dns_test_service(
+                store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .is_some();
+        (admitted, completion.await.unwrap())
+    }
+
+    /// The upstream addresses the direct transparent TCP path pins for curl
+    /// connecting to `destination`, or why it refused. The policy decision is
+    /// made for curl's supplied identity, as the connection handler makes it
+    /// for the captured socket's process.
+    async fn direct_connector(
+        store: &Arc<ResolvedEndpointStore>,
+        engine: &Arc<OpaEngine>,
+        destination: SocketAddr,
+        trusted_host_gateway: Option<IpAddr>,
+    ) -> std::result::Result<Vec<SocketAddr>, String> {
+        let target = resolve_transparent_target(
+            destination,
+            Some(&policy_dns_test_service(
+                store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        let (open, _) = staged_curl_open(destination, engine.current_generation());
+        let mut decision = authorize_supplied_identity(
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            EgressIntent::transparent_tcp(target.host, destination.port()),
+            &open.binary_identity,
+        );
+        if let NetworkAction::Deny { reason } = &decision.action {
+            return Err(format!("policy denied: {reason}"));
+        }
+        pin_transparent_tcp(
+            &policy_dns_test_service(store, &PolicyEngine::from(engine.clone())),
+            &PolicyEngine::from(engine.clone()),
+            trusted_host_gateway,
+            destination,
+            &mut decision,
+        )
+        .await
+        .map(|(_, connector)| connector.addrs().to_vec())
+        .map_err(|refusal| format!("{refusal:?}"))
+    }
+
+    /// curl's policy decision for a transparent TCP connection to `host`.
+    fn direct_decision(engine: &Arc<OpaEngine>, host: &str, port: u16) -> EgressDecision {
+        let (open, _) = staged_curl_open(
+            SocketAddr::new("198.18.0.2".parse().unwrap(), port),
+            engine.current_generation(),
+        );
+        authorize_supplied_identity(
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            EgressIntent::transparent_tcp(host.to_string(), port),
+            &open.binary_identity,
+        )
+    }
+
+    /// On the direct path too, one name allowed for two binaries pins each
+    /// connection to what its own endpoint permits: curl reaches only the
+    /// public address through its wildcard.
+    #[tokio::test]
+    async fn direct_transparent_pin_reaches_only_what_the_connecting_binary_may() {
+        let policy = r"
+network_policies:
+  database:
+    name: database
+    endpoints:
+      - { host: db.service.example, port: 5432, protocol: tcp }
+    binaries: [{ path: /usr/bin/psql }]
+  service:
+    name: service
+    endpoints:
+      - { host: '*.service.example', port: 5432, protocol: tcp }
+    binaries: [{ path: /usr/bin/curl }]
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+";
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(
+            native_identity_engine(rego, &policy_with_native_executable_paths(policy)).unwrap(),
+        );
+        let store = policy_dns_test_store();
+        let answer = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            vec!["10.2.3.4".parse().unwrap(), "8.8.8.8".parse().unwrap()],
+        )
+        .answer_query(
+            "db.service.example",
+            crate::policy_dns::AddressFamily::Ipv4,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            direct_connector(&store, &engine, SocketAddr::new(answer.address, 5432), None).await,
+            Ok(vec!["8.8.8.8:5432".parse().unwrap()])
+        );
+    }
+
+    /// A decision made before a reload is re-evaluated: an unrelated reload is
+    /// followed and the pin starts at the current generation, while a reload
+    /// that changes the connection's rules is refused.
+    #[tokio::test]
+    async fn direct_transparent_pin_re_evaluates_a_reload_after_the_decision() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let mapped = publish_mapping(&store, "db.example", engine.current_generation());
+        let destination = SocketAddr::new(mapped.synthetic_address, 5432);
+        let mut decision = direct_decision(&engine, "db.example", 5432);
+        assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+        engine
+            .reload(
+                rego,
+                &policy_with_native_executable_paths(POLICY_DNS_OPEN_POLICY),
+            )
+            .unwrap();
+        let (guard, _) = pin_transparent_tcp(
+            &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+            &PolicyEngine::from(engine.clone()),
+            None,
+            destination,
+            &mut decision,
+        )
+        .await
+        .expect("an unrelated reload is followed");
+        assert_eq!(guard.captured_generation(), engine.current_generation());
+
+        let mut decision = direct_decision(&engine, "db.example", 5432);
+        let moved =
+            POLICY_DNS_OPEN_POLICY.replace("db.example, port: 5432", "db.example, port: 5433");
+        assert_ne!(moved, POLICY_DNS_OPEN_POLICY);
+        engine
+            .reload(rego, &policy_with_native_executable_paths(&moved))
+            .unwrap();
         assert!(matches!(
-            pinned_transparent_plan(&store, mapped_destination, &reloaded),
-            Err(MappingLookupError::StalePolicy)
+            pin_transparent_tcp(
+                &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+                &PolicyEngine::from(engine.clone()),
+                None,
+                destination,
+                &mut decision
+            )
+            .await,
+            Err(TransparentPinRefusal::Mapping(_))
         ));
+    }
+
+    /// An observation pins no address, even for a name policy allows, and an
+    /// expired mapping whose refresh fails pins nothing.
+    #[tokio::test]
+    async fn direct_transparent_pin_refuses_observations_and_expired_mappings() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let observed = publish_observation(&store, "pypi.org", engine.current_generation());
+        assert!(matches!(
+            pin_transparent_tcp(
+                &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+                &PolicyEngine::from(engine.clone()),
+                None,
+                SocketAddr::new(observed.synthetic_address, 80),
+                &mut direct_decision(&engine, "pypi.org", 80),
+            )
+            .await,
+            Err(TransparentPinRefusal::Mapping(_))
+        ));
+
+        let mapped = publish_mapping(&store, "db.example", engine.current_generation());
+        store
+            .expire(std::time::Instant::now() + std::time::Duration::from_secs(31))
+            .unwrap();
+        assert!(matches!(
+            pin_transparent_tcp(
+                &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+                &PolicyEngine::from(engine.clone()),
+                None,
+                SocketAddr::new(mapped.synthetic_address, 5432),
+                &mut direct_decision(&engine, "db.example", 5432),
+            )
+            .await,
+            Err(TransparentPinRefusal::Mapping(MappingLookupError::Expired))
+        ));
+    }
+
+    /// The pinned connector dials only the mapping's addresses for the
+    /// authorized endpoint and never resolves the name.
+    #[tokio::test]
+    async fn direct_transparent_pin_dials_only_the_mapped_addresses() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let mapped = publish_mapping(&store, "db.example", engine.current_generation());
+        let mut decision = direct_decision(&engine, "db.example", 5432);
+        let (guard, connector) = pin_transparent_tcp(
+            &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+            &PolicyEngine::from(engine.clone()),
+            None,
+            SocketAddr::new(mapped.synthetic_address, 5432),
+            &mut decision,
+        )
+        .await
+        .unwrap();
+        assert_eq!(connector.addrs(), &["203.0.113.8:5432".parse().unwrap()]);
+        assert_eq!(guard.captured_generation(), decision.policy_generation);
+    }
+
+    /// A client keeps a policy DNS answer and opens a new connection to it
+    /// after a reload that does not touch that endpoint, as Claude Code
+    /// (`node`) does with `api.anthropic.com` when an operator approves another
+    /// host. The answer still stands: nothing it was published for changed.
+    #[tokio::test]
+    async fn policy_dns_answer_survives_a_reload_that_keeps_its_endpoint() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let dns = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            vec!["8.8.8.8".parse().unwrap()],
+        );
+        let open_to = |destination| admit_staged(&store, &engine, destination);
+        let answer = dns
+            .answer_query(
+                "pypi.org",
+                crate::policy_dns::AddressFamily::Ipv4,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        let cached = SocketAddr::new(answer.address, 80);
+        assert_eq!(open_to(cached).await, (true, TcpOpenDecision::RelayReady));
+
+        // Approve an endpoint for another host.
+        let approved = POLICY_DNS_OPEN_POLICY.replace(
+            "filesystem_policy:",
+            "  github:\n    name: github\n    endpoints:\n      - { host: github.com, port: 443 }\n    binaries: [{ path: /usr/bin/curl }]\nfilesystem_policy:",
+        );
+        engine
+            .reload(rego, &policy_with_native_executable_paths(&approved))
+            .unwrap();
+        assert!(engine.current_generation() > answer.policy_generation);
+
+        assert_eq!(open_to(cached).await, (true, TcpOpenDecision::RelayReady));
+    }
+
+    /// Publish a policy DNS answer for `name` resolving to `addresses` under
+    /// the engine's current policy (`initial`), check that curl may connect to
+    /// it on `port`, then reload with `reloaded`. Returns the synthetic address
+    /// the client kept.
+    #[allow(
+        clippy::future_not_send,
+        clippy::too_many_arguments,
+        reason = "the test resolver's future is not Send; the helper runs on the test's task"
+    )]
+    async fn keep_answer_across(
+        engine: &Arc<OpaEngine>,
+        store: &Arc<ResolvedEndpointStore>,
+        trusted_host_gateway: Option<IpAddr>,
+        initial: &str,
+        name: &str,
+        port: u16,
+        addresses: Vec<IpAddr>,
+        reloaded: &str,
+    ) -> IpAddr {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let dns = crate::policy_dns::test_service_with_gateway(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            addresses,
+            trusted_host_gateway,
+        );
+        let answer = dns
+            .answer_query(
+                name,
+                crate::policy_dns::AddressFamily::Ipv4,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            staged_connector(
+                store,
+                engine,
+                SocketAddr::new(answer.address, port),
+                trusted_host_gateway
+            )
+            .await
+            .is_ok(),
+            "{name}:{port} before the reload"
+        );
+        assert_ne!(reloaded, initial);
+        engine
+            .reload(rego, &policy_with_native_executable_paths(reloaded))
+            .unwrap();
+        assert!(engine.current_generation() > answer.policy_generation);
+        answer.address
+    }
+
+    /// Publish a policy DNS answer for `pypi.org` resolving to `8.8.8.8`, check
+    /// that curl may connect to it on port 80, then reload with `reloaded`.
+    /// Returns the synthetic address the client kept.
+    #[allow(
+        clippy::future_not_send,
+        reason = "the test resolver's future is not Send; the helper runs on the test's task"
+    )]
+    async fn keep_pypi_answer_across(
+        engine: &Arc<OpaEngine>,
+        store: &Arc<ResolvedEndpointStore>,
+        reloaded: &str,
+    ) -> IpAddr {
+        keep_answer_across(
+            engine,
+            store,
+            None,
+            POLICY_DNS_OPEN_POLICY,
+            "pypi.org",
+            80,
+            vec!["8.8.8.8".parse().unwrap()],
+            reloaded,
+        )
+        .await
+    }
+
+    /// The upstream addresses a staged curl open to `destination` may dial, or
+    /// the refusal sent back to the capture socket. Policy DNS passes its
+    /// trusted host gateway as the backend gateway.
+    async fn staged_connector(
+        store: &Arc<ResolvedEndpointStore>,
+        engine: &Arc<OpaEngine>,
+        destination: SocketAddr,
+        trusted_host_gateway: Option<IpAddr>,
+    ) -> std::result::Result<Vec<SocketAddr>, TcpOpenDecision> {
+        let (open, completion) = staged_curl_open(destination, engine.current_generation());
+        let accepted = preauthorize_transparent_open(
+            open,
+            Some(&policy_dns_test_service(
+                store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            trusted_host_gateway,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await;
+        let decision = completion.await.unwrap();
+        match accepted {
+            Some((_, _, _, transparent)) => {
+                assert_eq!(decision, TcpOpenDecision::RelayReady);
+                let (_, connector) = transparent.and_then(|open| open.authorization).unwrap();
+                Ok(connector.addrs().to_vec())
+            }
+            None => Err(decision),
+        }
+    }
+
+    /// curl and its supplied identity may reach `host.openshell.internal`
+    /// through the trusted host gateway, as policy DNS answers for it.
+    const HOST_GATEWAY_CURL_POLICY: &str = r"
+network_policies:
+  gateway:
+    name: gateway
+    endpoints:
+      - { host: host.openshell.internal, port: 8080, protocol: tcp }
+    binaries: [{ path: /usr/bin/curl }]
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+";
+
+    /// Add a policy for another host, the way an operator approves one.
+    fn approve_github(policy: &str) -> String {
+        policy.replace(
+            "filesystem_policy:",
+            "  github:\n    name: github\n    endpoints:\n      - { host: github.com, port: 443 }\n    binaries: [{ path: /usr/bin/curl }]\nfilesystem_policy:",
+        )
+    }
+
+    /// A port the policy does not allow is refused by the policy decision for
+    /// the mapped name, like any other denied connection, and the denial is
+    /// sent to the policy advisor as a proposal.
+    #[tokio::test]
+    async fn policy_dns_answer_on_a_port_the_policy_denies_is_a_proposed_policy_denial() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let kept =
+            keep_pypi_answer_across(&engine, &store, &approve_github(POLICY_DNS_OPEN_POLICY)).await;
+
+        let (denial_tx, mut denial_rx) = mpsc::unbounded_channel();
+        let (open, completion) =
+            staged_curl_open(SocketAddr::new(kept, 22), engine.current_generation());
+        let accepted = preauthorize_transparent_open(
+            open,
+            Some(&policy_dns_test_service(
+                &store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            None,
+            None,
+            false,
+            Some(&denial_tx),
+            None,
+        )
+        .await;
+        assert!(accepted.is_none());
+        assert_eq!(
+            completion.await.unwrap(),
+            TcpOpenDecision::Denied(TcpOpenDenial::PolicyDenied)
+        );
+        let proposal = denial_rx.try_recv().expect("the denial is proposed");
+        assert_eq!((proposal.host.as_str(), proposal.port), ("pypi.org", 22));
+    }
+
+    /// Widening `allowed_ips` never adds an address to a kept answer: it pins
+    /// only what passed when it was published. A fresh lookup pins the
+    /// newly permitted address too.
+    #[tokio::test]
+    async fn a_reload_never_adds_an_address_to_a_kept_answer() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let narrow = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            r#"{ host: pypi.org, port: 80, allowed_ips: ["8.8.8.0/24"] }"#,
+        );
+        let wide = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            r#"{ host: pypi.org, port: 80, allowed_ips: ["8.8.8.0/24", "9.9.9.0/24"] }"#,
+        );
+        let engine = Arc::new(native_identity_engine(rego, &narrow).unwrap());
+        let store = policy_dns_test_store();
+        let resolved = vec!["8.8.8.8".parse().unwrap(), "9.9.9.9".parse().unwrap()];
+        let kept = keep_answer_across(
+            &engine,
+            &store,
+            None,
+            &narrow,
+            "pypi.org",
+            80,
+            resolved.clone(),
+            &wide,
+        )
+        .await;
+
+        assert_eq!(
+            staged_connector(&store, &engine, SocketAddr::new(kept, 80), None).await,
+            Ok(vec!["8.8.8.8:80".parse().unwrap()])
+        );
+        let fresh = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            resolved,
+        )
+        .answer_query(
+            "pypi.org",
+            crate::policy_dns::AddressFamily::Ipv4,
+            std::time::Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            staged_connector(&store, &engine, SocketAddr::new(fresh.address, 80), None).await,
+            Ok(vec![
+                "8.8.8.8:80".parse().unwrap(),
+                "9.9.9.9:80".parse().unwrap()
+            ])
+        );
+    }
+
+    /// The trusted host gateway alias keeps working with a kept answer after
+    /// an unrelated reload, pinned to the gateway alone.
+    #[tokio::test]
+    async fn kept_host_gateway_answer_survives_an_unrelated_reload() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, HOST_GATEWAY_CURL_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let gateway: IpAddr = "172.23.0.1".parse().unwrap();
+        let kept = keep_answer_across(
+            &engine,
+            &store,
+            Some(gateway),
+            HOST_GATEWAY_CURL_POLICY,
+            "host.openshell.internal",
+            8080,
+            Vec::new(),
+            &approve_github(HOST_GATEWAY_CURL_POLICY),
+        )
+        .await;
+
+        assert_eq!(
+            staged_connector(&store, &engine, SocketAddr::new(kept, 8080), Some(gateway)).await,
+            Ok(vec![SocketAddr::new(gateway, 8080)])
+        );
+    }
+
+    /// A name first looked up while unknown gets an observation address. Once
+    /// policy approves the name, the kept observation still cannot reach it;
+    /// a fresh lookup gets a policy-backed address that can.
+    #[tokio::test]
+    async fn a_kept_observation_is_refused_after_its_name_is_approved() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let dns = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            vec!["140.82.112.3".parse().unwrap()],
+        );
+        let lookup = || {
+            dns.answer_query(
+                "github.com",
+                crate::policy_dns::AddressFamily::Ipv4,
+                std::time::Instant::now(),
+            )
+        };
+        let observed = lookup().await.unwrap();
+        engine
+            .reload(
+                rego,
+                &policy_with_native_executable_paths(&approve_github(POLICY_DNS_OPEN_POLICY)),
+            )
+            .unwrap();
+
+        assert_eq!(
+            staged_connector(
+                &store,
+                &engine,
+                SocketAddr::new(observed.address, 443),
+                None
+            )
+            .await,
+            Err(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination))
+        );
+        let approved = lookup().await.unwrap();
+        assert_ne!(approved.address, observed.address);
+        assert_eq!(
+            staged_connector(
+                &store,
+                &engine,
+                SocketAddr::new(approved.address, 443),
+                None
+            )
+            .await,
+            Ok(vec!["140.82.112.3:443".parse().unwrap()])
+        );
+    }
+
+    /// A control-plane port added to an exact host's endpoint is still refused
+    /// by the destination rules with a kept answer, while the old port works.
+    #[tokio::test]
+    async fn kept_answer_on_a_newly_allowed_control_plane_port_is_refused() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let widened = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            "{ host: pypi.org, ports: [80, 6443] }",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &widened).await;
+
+        assert_eq!(
+            staged_connector(&store, &engine, SocketAddr::new(kept, 6443), None).await,
+            Err(TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination))
+        );
+    }
+
+    /// The direct transparent path keeps a kept answer through a reordered
+    /// policy, like the staged path.
+    #[tokio::test]
+    async fn direct_transparent_pin_survives_reordering_its_policy() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let reordered = POLICY_DNS_OPEN_POLICY.replace(
+            "      - { host: pypi.org, port: 80 }",
+            "      - { host: files.pythonhosted.org, port: 80 }\n      - { host: pypi.org, port: 80 }",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &reordered).await;
+
+        assert_eq!(
+            direct_connector(&store, &engine, SocketAddr::new(kept, 80), None).await,
+            Ok(vec!["8.8.8.8:80".parse().unwrap()])
+        );
+    }
+
+    /// The direct transparent path refuses a kept answer whose addresses the
+    /// reloaded endpoint forbids.
+    #[tokio::test]
+    async fn direct_transparent_pin_refuses_addresses_the_reloaded_endpoint_forbids() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let restricted = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            r#"{ host: pypi.org, port: 80, allowed_ips: ["1.1.1.0/24"] }"#,
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &restricted).await;
+
+        assert!(
+            direct_connector(&store, &engine, SocketAddr::new(kept, 80), None)
+                .await
+                .is_err()
+        );
+    }
+
+    /// The direct transparent path pins a kept host gateway answer to the
+    /// trusted gateway after an unrelated reload.
+    #[tokio::test]
+    async fn direct_transparent_pin_keeps_the_host_gateway_across_a_reload() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, HOST_GATEWAY_CURL_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let gateway: IpAddr = "172.23.0.1".parse().unwrap();
+        let kept = keep_answer_across(
+            &engine,
+            &store,
+            Some(gateway),
+            HOST_GATEWAY_CURL_POLICY,
+            "host.openshell.internal",
+            8080,
+            Vec::new(),
+            &approve_github(HOST_GATEWAY_CURL_POLICY),
+        )
+        .await;
+
+        assert_eq!(
+            direct_connector(&store, &engine, SocketAddr::new(kept, 8080), Some(gateway)).await,
+            Ok(vec![SocketAddr::new(gateway, 8080)])
+        );
+    }
+
+    /// Inserting an endpoint before `pypi.org` in its own policy moves it to a
+    /// new position without changing what it allows.
+    #[tokio::test]
+    async fn policy_dns_answer_survives_reordering_its_policy() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let reordered = POLICY_DNS_OPEN_POLICY.replace(
+            "      - { host: pypi.org, port: 80 }",
+            "      - { host: files.pythonhosted.org, port: 80 }\n      - { host: pypi.org, port: 80 }",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &reordered).await;
+
+        assert_eq!(
+            admit_staged(&store, &engine, SocketAddr::new(kept, 80)).await,
+            (true, TcpOpenDecision::RelayReady)
+        );
+    }
+
+    /// A port added to the endpoint can be used with the kept answer, and the
+    /// old port still works.
+    #[tokio::test]
+    async fn policy_dns_answer_serves_a_port_added_to_its_endpoint() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let widened = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            "{ host: pypi.org, ports: [80, 443] }",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &widened).await;
+
+        for port in [80, 443] {
+            assert_eq!(
+                admit_staged(&store, &engine, SocketAddr::new(kept, port)).await,
+                (true, TcpOpenDecision::RelayReady),
+                "port {port}"
+            );
+        }
+    }
+
+    /// Narrower `allowed_ips` that still permit the resolved address leave the
+    /// kept answer usable.
+    #[tokio::test]
+    async fn policy_dns_answer_survives_allowed_ips_that_still_permit_it() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let restricted = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            r#"{ host: pypi.org, port: 80, allowed_ips: ["8.8.8.0/24"] }"#,
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &restricted).await;
+
+        assert_eq!(
+            admit_staged(&store, &engine, SocketAddr::new(kept, 80)).await,
+            (true, TcpOpenDecision::RelayReady)
+        );
+    }
+
+    /// A reload whose endpoint no longer permits any address the name resolved
+    /// to refuses the kept answer. The name still correlates; the refusal is
+    /// the current endpoint's destination check, and a fresh lookup is refused
+    /// for the same reason.
+    #[tokio::test]
+    async fn policy_dns_answer_whose_addresses_the_reloaded_endpoint_forbids_is_refused() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let restricted = POLICY_DNS_OPEN_POLICY.replace(
+            "{ host: pypi.org, port: 80 }",
+            r#"{ host: pypi.org, port: 80, allowed_ips: ["1.1.1.0/24"] }"#,
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &restricted).await;
+        let cached = SocketAddr::new(kept, 80);
+
+        assert_eq!(
+            admit_staged(&store, &engine, cached).await,
+            (
+                false,
+                TcpOpenDecision::Denied(TcpOpenDenial::InvalidDestination)
+            )
+        );
+        let target = resolve_transparent_target(
+            cached,
+            Some(&policy_dns_test_service(
+                &store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+        )
+        .await
+        .expect("the kept answer still names pypi.org");
+        assert_eq!(target.host, "pypi.org");
+        let (open, _) = staged_curl_open(cached, engine.current_generation());
+        let mut decision = authorize_supplied_identity(
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            EgressIntent::connect("pypi.org".to_string(), 80),
+            &open.binary_identity,
+        );
+        assert!(matches!(decision.action, NetworkAction::Allow { .. }));
+        hydrate_destination_plan(&mut decision, None, None).unwrap();
+        assert!(matches!(
+            pinned_transparent_plan(
+                &policy_dns_test_service(&store, &PolicyEngine::from(engine.clone())),
+                cached,
+                &decision
+            )
+            .await,
+            Err(MappingLookupError::InvalidMapping)
+        ));
+
+        let dns = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            vec!["8.8.8.8".parse().unwrap()],
+        );
+        assert!(
+            dns.answer_query(
+                "pypi.org",
+                crate::policy_dns::AddressFamily::Ipv4,
+                std::time::Instant::now(),
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    /// A kept answer gives no access the current policy does not: once its
+    /// host leaves the policy, or the policy is quarantined, it is refused by
+    /// the policy decision.
+    #[tokio::test]
+    async fn policy_dns_answer_is_refused_once_the_policy_no_longer_allows_it() {
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let without_pypi = POLICY_DNS_OPEN_POLICY.replace(
+            "      - { host: pypi.org, port: 80 }",
+            "      - { host: files.pythonhosted.org, port: 80 }",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &without_pypi).await;
+        assert_eq!(
+            admit_staged(&store, &engine, SocketAddr::new(kept, 80)).await,
+            (false, TcpOpenDecision::Denied(TcpOpenDenial::PolicyDenied))
+        );
+
+        let engine = Arc::new(native_identity_engine(rego, POLICY_DNS_OPEN_POLICY).unwrap());
+        let store = policy_dns_test_store();
+        let approved = POLICY_DNS_OPEN_POLICY.replace(
+            "filesystem_policy:",
+            "  github:\n    name: github\n    endpoints:\n      - { host: github.com, port: 443 }\n    binaries: [{ path: /usr/bin/curl }]\nfilesystem_policy:",
+        );
+        let kept = keep_pypi_answer_across(&engine, &store, &approved).await;
+        engine.enter_fail_closed("test quarantine").unwrap();
+        let (admitted, _) = admit_staged(&store, &engine, SocketAddr::new(kept, 80)).await;
+        assert!(!admitted);
+    }
+
+    /// One name allowed for two binaries with different destination rules:
+    /// psql may reach a private address of its exact host, curl only public
+    /// addresses through a wildcard. The answer pins both addresses, and each
+    /// connection reaches only what its own endpoint permits.
+    #[tokio::test]
+    async fn policy_dns_answer_reaches_only_what_the_connecting_binary_may() {
+        let policy = r"
+network_policies:
+  database:
+    name: database
+    endpoints:
+      - { host: db.service.example, port: 5432, protocol: tcp }
+    binaries: [{ path: /usr/bin/psql }]
+  service:
+    name: service
+    endpoints:
+      - { host: '*.service.example', port: 5432, protocol: tcp }
+    binaries: [{ path: /usr/bin/curl }]
+filesystem_policy: { include_workdir: true, read_only: [], read_write: [] }
+landlock: { compatibility: best_effort }
+process: { run_as_user: sandbox, run_as_group: sandbox }
+";
+        let rego = include_str!("../data/sandbox-policy.rego");
+        let engine = Arc::new(
+            native_identity_engine(rego, &policy_with_native_executable_paths(policy)).unwrap(),
+        );
+        let store = policy_dns_test_store();
+        let dns = crate::policy_dns::test_service(
+            PolicyEngine::from(engine.clone()),
+            store.clone(),
+            vec!["10.2.3.4".parse().unwrap(), "8.8.8.8".parse().unwrap()],
+        );
+        let answer = dns
+            .answer_query(
+                "db.service.example",
+                crate::policy_dns::AddressFamily::Ipv4,
+                std::time::Instant::now(),
+            )
+            .await
+            .unwrap();
+        let mapping = store
+            .lookup(answer.address, 5432, std::time::Instant::now())
+            .unwrap();
+        assert_eq!(
+            mapping.record.pinned_addresses,
+            [
+                "10.2.3.4".parse::<IpAddr>().unwrap(),
+                "8.8.8.8".parse().unwrap()
+            ]
+        );
+
+        let destination = SocketAddr::new(answer.address, 5432);
+        let (open, completion) = staged_curl_open(destination, engine.current_generation());
+        let (_, _, _, transparent) = preauthorize_transparent_open(
+            open,
+            Some(&policy_dns_test_service(
+                &store,
+                &PolicyEngine::from(engine.clone()),
+            )),
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("curl may reach the public address");
+        assert_eq!(completion.await.unwrap(), TcpOpenDecision::RelayReady);
+        let (_, connector) = transparent.and_then(|open| open.authorization).unwrap();
+        assert_eq!(connector.addrs(), &["8.8.8.8:5432".parse().unwrap()]);
+    }
+
+    #[test]
+    fn policy_change_close_records_the_pinned_generation() {
+        let event = build_l7_tunnel_close_after_policy_change_event(
+            "api.github.com",
+            443,
+            DecisionProvenance::new("opa", 1),
+            &miette::miette!(
+                "policy generation is stale [captured_generation:1 current_generation:2]"
+            ),
+        );
+        let json = serde_json::to_value(event).unwrap();
+        assert_eq!(json["action"], "Denied");
+        assert_eq!(
+            json["firewall_rule"],
+            serde_json::json!({"name": "-", "type": "opa", "version": "1"})
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mapping_denial_after_evaluation_records_the_decision_generation() {
+        let workload: SocketAddr = "10.0.0.5:40000".parse().unwrap();
+        let original: SocketAddr = "198.18.0.2:443".parse().unwrap();
+
+        let stale = build_transparent_mapping_denial_event(
+            workload,
+            original,
+            Some("api.example.test"),
+            MappingLookupError::PolicyChanged,
+            Some(DecisionProvenance::new("opa", 5)),
+        );
+        let stale = serde_json::to_value(stale).unwrap();
+        assert_eq!(
+            stale["status_detail"],
+            "transparent_tcp_mapping_stale_policy"
+        );
+        assert_eq!(
+            stale["firewall_rule"],
+            serde_json::json!({"name": "-", "type": "opa", "version": "5"})
+        );
+
+        let before_evaluation = build_transparent_mapping_denial_event(
+            workload,
+            original,
+            None,
+            MappingLookupError::Missing,
+            None,
+        );
+        let before_evaluation = serde_json::to_value(before_evaluation).unwrap();
+        assert_eq!(
+            before_evaluation["status_detail"],
+            "transparent_tcp_mapping_missing"
+        );
+        assert!(before_evaluation.get("firewall_rule").is_none());
     }
 
     #[test]
@@ -9304,18 +10313,21 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             &open.binary_identity,
             "endpoint blocked.invalid:80 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            Some(DecisionProvenance::new("opa", 4)),
         );
         assert_eq!(
             mapped.format_shorthand(),
             format!(
-                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [reason:transparent_tcp_policy_denied]",
+                "NET:OPEN [MED] DENIED {}(0) -> blocked.invalid:80 [policy:- engine:opa] [reason:transparent_tcp_policy_denied]",
                 executable_path("/usr/bin/curl").display()
             )
         );
+        let mapped = serde_json::to_value(mapped).unwrap();
         assert_eq!(
-            serde_json::to_value(mapped).unwrap()["dst_endpoint"],
+            mapped["dst_endpoint"],
             serde_json::json!({"domain": "blocked.invalid", "ip": "198.18.0.2", "port": 80})
         );
+        assert_eq!(mapped["firewall_rule"]["version"], "4");
 
         let unmapped = build_staged_transparent_denial_event(
             "203.0.113.7:443".parse().unwrap(),
@@ -9323,11 +10335,14 @@ process: {{ run_as_user: sandbox, run_as_group: sandbox }}
             &open.binary_identity,
             "endpoint 203.0.113.7:443 is not allowed by any policy",
             "transparent_tcp_policy_denied",
+            None,
         );
+        let unmapped = serde_json::to_value(unmapped).unwrap();
         assert_eq!(
-            serde_json::to_value(unmapped).unwrap()["dst_endpoint"],
+            unmapped["dst_endpoint"],
             serde_json::json!({"ip": "203.0.113.7", "port": 443})
         );
+        assert!(unmapped.get("firewall_rule").is_none());
     }
 
     #[tokio::test]
@@ -9622,8 +10637,8 @@ network_policies:
     #[tokio::test]
     async fn staged_transparent_open_dials_pinned_ipv6_for_synthetic_ipv6() {
         use crate::policy_dns::{
-            AddressFamily, NormalizedName, PolicyEndpointId, PublishRequest, ResolvedEndpointStore,
-            ResolvedPortContract, StoreConfig, SyntheticPools,
+            AddressFamily, NormalizedName, PublishRequest, ResolvedEndpointStore, StoreConfig,
+            SyntheticPools,
         };
 
         let engine = Arc::new(
@@ -9666,19 +10681,9 @@ process:
                 PublishRequest {
                     normalized_name: NormalizedName::parse("api.example.com").unwrap(),
                     family: AddressFamily::Ipv6,
-                    allocation_identity: [7; 32],
                     policy_generation: engine.current_generation(),
                     ttl: std::time::Duration::from_secs(30),
-                    eligible_ports: std::collections::BTreeSet::from([443]),
-                    contracts: vec![ResolvedPortContract {
-                        endpoint_id: PolicyEndpointId {
-                            policy_name: "allowed".to_string(),
-                            endpoint_index: 0,
-                        },
-                        port: 443,
-                        destination_plan: build_pinned_validation_plan(vec![upstream]).unwrap(),
-                        pinned_addresses: vec![upstream],
-                    }],
+                    pinned_addresses: vec![upstream],
                 },
                 engine.current_generation(),
                 std::time::Instant::now(),
@@ -10091,19 +11096,53 @@ process:
             );
         }
 
-        // A policy reload starts a new generation; the old IPv6 mapping is
-        // stale and no longer authorizes a connection.
+        // An unchanged policy keeps the IPv6 placeholder usable, while each
+        // new connection is authorized by the current policy.
         engine
             .reload(
                 include_str!("../data/sandbox-policy.rego"),
                 MEDIATED_IPV6_POLICY,
             )
             .unwrap();
+        let (pending, completion) = open(Ok(curl_identity()), SocketAddr::new(synthetic[0], 443));
+        let accepted = preauthorize_transparent_open(
+            pending,
+            Some(&runtime.service),
+            &PolicyEngine::from(engine.clone()),
+            &BinaryIdentityCache::new(),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("unchanged policy preserves the cached IPv6 destination");
+        assert_eq!(completion.await.unwrap(), TcpOpenDecision::RelayReady);
+        let (_, connector) = accepted
+            .3
+            .and_then(|open| open.authorization)
+            .expect("transparent authorization after reload");
+        assert_eq!(
+            connector.addrs(),
+            [SocketAddr::new(
+                "2606:4700::6810:84e5".parse().unwrap(),
+                443
+            )]
+        );
+
+        // Removing the hostname revokes access through the same placeholder.
+        engine
+            .reload(
+                include_str!("../data/sandbox-policy.rego"),
+                &MEDIATED_IPV6_POLICY.replacen("host: v6.example", "host: removed.example", 1),
+            )
+            .unwrap();
         assert_denied(
             &runtime.service,
             &network_engine,
             open(Ok(curl_identity()), SocketAddr::new(synthetic[0], 443)),
-            "stale policy generation",
+            "hostname removed from current policy",
         )
         .await;
     }
@@ -12242,6 +13281,12 @@ network_policies:
 
     #[tokio::test]
     async fn dial_upstream_preserves_trailing_dot_in_hostname_connect() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01, 0.1, 1.0])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
         // Fake upstream proxy: capture the request line, then 200.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_addr = listener.local_addr().unwrap();
@@ -12281,6 +13326,13 @@ network_policies:
             request.starts_with("CONNECT api.example.com.:443 HTTP/1.1\r\n"),
             "proxy must receive the absolute FQDN: {request}"
         );
+        let rendered = recorder.handle().render();
+        assert!(rendered.lines().any(|line| {
+            line.starts_with("openshell_supervisor_upstream_connect_duration_seconds_count{")
+                && line.contains("route=\"proxy\"")
+                && line.contains("result=\"success\"")
+                && line.ends_with(" 1")
+        }));
     }
 
     #[test]
@@ -12452,11 +13504,12 @@ network_policies:
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash")
                 .with_cmd_line("curl http://api.example.com/v1/models"),
             reason,
-            "opa",
+            DecisionProvenance::new("opa", 9),
         );
         let json = event.to_json().unwrap();
 
         assert_eq!(json["status_detail"], reason);
+        assert_eq!(json["firewall_rule"]["version"], "9");
         assert_eq!(json["action"], "Denied");
         assert_eq!(json["disposition"], "Blocked");
     }
@@ -12528,6 +13581,7 @@ network_policies:
         assert!(json["actor"]["process"].get("parent_process").is_none());
         assert_eq!(json["dst_endpoint"]["domain"], "redis.openshell.demo");
         assert_eq!(json["firewall_rule"]["name"], "redis");
+        assert_eq!(json["firewall_rule"]["version"], "7");
         assert_eq!(json["unmapped"]["synthetic_destination"], "198.18.0.7:6379");
         assert_eq!(
             json["unmapped"]["connected_real_destination"],
@@ -12645,7 +13699,7 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
@@ -12657,11 +13711,12 @@ network_policies:
             &path,
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "policy denied",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
         for event in [&allowed, &denied] {
+            assert_eq!(event["firewall_rule"]["version"], "3");
             assert_eq!(event["http_request"]["url"]["path"], "/v1/[CREDENTIAL]");
             let serialized = event.to_string();
             assert!(!serialized.contains("API_TOKEN"), "{serialized}");
@@ -12681,7 +13736,7 @@ network_policies:
             &forward_telemetry_path(target),
             &Process::from_bypass("/usr/bin/curl", "42", "/usr/bin/bash").with_cmd_line("curl"),
             "allow_api",
-            "opa",
+            DecisionProvenance::new("opa", 3),
         )
         .to_json()
         .unwrap();
@@ -12776,6 +13831,7 @@ network_policies:
             request_body_credential_rewrite: false,
             allow_uninspected_credentials: false,
             provider_credentialed: false,
+            propagation: crate::l7::UpstreamPropagation::default(),
             websocket_graphql_policy: false,
             credential_signing: crate::l7::CredentialSigning::None,
             signing_service: String::new(),
@@ -13409,6 +14465,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -13499,6 +14557,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 body_classifier: None,
                 generation_guard: &guard,
                 credential_generation: None,
@@ -13622,6 +14682,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier,
@@ -13672,6 +14734,7 @@ network_policies:
     ) -> Result<Vec<u8>> {
         inject_token_grant_for_forward_request(
             "GET",
+            "/v1/projects",
             "/v1/projects",
             raw,
             ctx,
@@ -13929,6 +14992,8 @@ network_policies:
                 &mut proxy_to_client,
                 &mut proxy_to_upstream,
                 ForwardRelayOptions {
+                    propagation: crate::l7::UpstreamPropagation::default(),
+                    graphql_post_policy: None,
                     generation_guard: guard,
                     credential_generation: None,
                     body_classifier: None,
@@ -14253,6 +15318,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -14276,6 +15342,7 @@ network_policies:
                     request_body_credential_rewrite: false,
                     allow_uninspected_credentials: false,
                     provider_credentialed: false,
+                    propagation: crate::l7::UpstreamPropagation::default(),
                     websocket_graphql_policy: false,
                     credential_signing: crate::l7::CredentialSigning::None,
                     signing_service: String::new(),
@@ -16367,6 +17434,26 @@ network_policies:
     }
 
     #[test]
+    fn test_prepare_forward_target_forwards_encoded_reserved_path_bytes_as_sent() {
+        let prepared = prepare_forward_target(
+            "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
+            crate::l7::path::CanonicalizeOptions {
+                allow_encoded_slash: true,
+                ..crate::l7::path::CanonicalizeOptions::default()
+            },
+        )
+        .expect("prepared target");
+        assert_eq!(
+            prepared.canonical_path,
+            "/tags/urn:example:region-1:cluster%2Fdemo"
+        );
+        assert_eq!(
+            prepared.upstream_target, "/tags/urn%3Aexample%3Aregion-1%3Acluster%2Fdemo?x=1",
+            "the forwarded target must keep the client's encoding"
+        );
+    }
+
+    #[test]
     fn test_rewrite_resolves_placeholder_auth_headers() {
         let (_, resolver) = SecretResolver::from_provider_env(
             [("ANTHROPIC_API_KEY".to_string(), "sk-test".to_string())]
@@ -16655,6 +17742,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -16740,6 +17829,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -16810,6 +17901,40 @@ network_policies:
     }
 
     #[tokio::test]
+    async fn forward_policy_reload_returns_403_and_records_one_cancelled_inspection() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets(&[0.001, 0.01])
+            .unwrap()
+            .build_recorder();
+        let _guard = ::metrics::set_default_local_recorder(&recorder);
+        metrics::describe_latency_histograms();
+        let correlation = crate::l7::correlation::RequestCorrelation::new_http(
+            "GET",
+            b"GET /api HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
+            &crate::l7::relay::L7EvalContext::default(),
+        );
+        let mut response = Vec::new();
+        reject_forward_policy_reload(&mut response, Some(&correlation), "policy changed")
+            .await
+            .unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 403 Forbidden\r\n"));
+        drop(correlation);
+
+        let rendered = recorder.handle().render();
+        let counts: Vec<_> = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("openshell_supervisor_request_inspection_duration_seconds_count{")
+            })
+            .collect();
+        assert_eq!(counts.len(), 1, "{rendered}");
+        assert!(
+            counts[0].contains("result=\"cancelled\"") && counts[0].ends_with(" 1"),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
     async fn test_forward_relay_guard_blocks_stale_generation_before_upstream_write() {
         let policy = include_str!("../data/sandbox-policy.rego");
         let policy_data = "network_policies: {}\n";
@@ -16832,6 +17957,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -16886,6 +18013,8 @@ network_policies:
             &mut proxy_to_client,
             &mut proxy_to_upstream,
             ForwardRelayOptions {
+                propagation: crate::l7::UpstreamPropagation::default(),
+                graphql_post_policy: None,
                 generation_guard: &guard,
                 credential_generation: None,
                 body_classifier: None,
@@ -17330,6 +18459,14 @@ network_policies:
         endpoint_yaml: &str,
         target: &str,
     ) -> (Vec<u8>, Vec<String>) {
+        let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        drive_forward_request_through_handler(endpoint_yaml, request).await
+    }
+
+    async fn drive_forward_request_through_handler(
+        endpoint_yaml: &str,
+        request: String,
+    ) -> (Vec<u8>, Vec<String>) {
         const POLICY_REGO: &str = include_str!("../data/sandbox-policy.rego");
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -17349,12 +18486,10 @@ network_policies:
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy_port = listener.local_addr().unwrap().port();
-        let target = target.to_string();
         let client = tokio::spawn(async move {
             let mut socket = connect_tcp_nodelay_best_effort(("127.0.0.1", proxy_port))
                 .await
                 .unwrap();
-            let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             socket.write_all(request.as_bytes()).await.unwrap();
             let mut response = Vec::new();
             socket.read_to_end(&mut response).await.unwrap();
@@ -17459,6 +18594,105 @@ network_policies:
         assert!(
             !resp.contains("503"),
             "SSRF runs before the fail-closed gate, so the 503 must not appear; got: {resp:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn forward_graphql_checks_get_and_post_parameters_before_the_destination() {
+        // Loopback is always blocked by the destination check, which runs after L7.
+        // Its distinct denial stage proves whether the request passed inspection.
+        for enforcement in ["enforce", "audit"] {
+            let endpoint = format!(
+                r#"      - host: "127.0.0.1"
+        port: 80
+        path: /graphql
+        protocol: graphql
+        enforcement: {enforcement}
+        rules:
+          - allow:
+              operation_type: query
+              fields: [viewer]
+"#
+            );
+            for (query, expected_stage, alias) in [
+                ("query=%7Bviewer%7D&vendor=one&Vendor=two", "ssrf", false),
+                (
+                    "%51uery=%7Badmin%7D&query=%7Bviewer%7D",
+                    "forward-l7-deny",
+                    true,
+                ),
+                (
+                    "query=%7Badmin%7D",
+                    if enforcement == "audit" {
+                        "ssrf"
+                    } else {
+                        "forward-l7-deny"
+                    },
+                    false,
+                ),
+            ] {
+                let target = format!("http://127.0.0.1/graphql?{query}");
+                let (response, stages) =
+                    Box::pin(drive_forward_through_handler(&endpoint, &target)).await;
+                assert_eq!(stages, [expected_stage], "{enforcement} {target}");
+                let response = std::str::from_utf8(&response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+                assert_eq!(response.contains("noncanonical alias"), alias, "{response}");
+            }
+            let body = r#"{"query":"{ viewer }","extra":"&query=mutation%7BdeleteAll%7D&x="}"#;
+            for (query, media_type, stage) in [
+                ("trace=1", "application/json", "ssrf"),
+                (
+                    "operationName=Delete",
+                    "application/json",
+                    "forward-l7-deny",
+                ),
+                (
+                    "trace=1",
+                    "application/x-www-form-urlencoded",
+                    "forward-l7-deny",
+                ),
+            ] {
+                let request = format!(
+                    "POST http://127.0.0.1/graphql?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: {media_type}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let (_, stages) =
+                    Box::pin(drive_forward_request_through_handler(&endpoint, request)).await;
+                assert_eq!(stages, [stage], "{enforcement} {query} {media_type}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn forward_graphql_rejects_a_stripped_content_type_on_the_wire() {
+        let Some(ip) = non_loopback_test_ipv4() else {
+            eprintln!("skipping: no routable non-loopback IPv4 test address");
+            return;
+        };
+        let upstream = TcpListener::bind((ip, 0)).await.unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let endpoint = format!(
+            "      - {{ host: '{ip}', port: {port}, allowed_ips: ['{ip}/32'], protocol: graphql, rules: [{{ allow: {{ operation_type: query }} }}] }}\n"
+        );
+        let body = r#"{"query":"{ viewer }"}"#;
+        let request = format!(
+            "POST http://{ip}:{port}/graphql HTTP/1.1\r\nHost: {ip}:{port}\r\nContent-Type: application/json\r\nConnection: Content-Type\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // The upstream never responds. The proxy must reject the final headers locally.
+        let (response, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Box::pin(drive_forward_request_through_handler(&endpoint, request)),
+        )
+        .await
+        .expect("forward proxy must reject before waiting for an upstream response");
+        assert!(
+            response.starts_with(b"HTTP/1.1 415 "),
+            "{}",
+            String::from_utf8_lossy(&response)
         );
     }
 

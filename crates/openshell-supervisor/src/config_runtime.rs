@@ -468,6 +468,7 @@ impl ConfigRuntime {
                         result.config_revision,
                         generation.clone(),
                     );
+                    let active_generation = ctx.engine.decision_generation(&generation);
                     self.policy_generation = Some(generation);
                     let policy = result
                         .policy
@@ -485,6 +486,7 @@ impl ConfigRuntime {
                                 .status(StatusId::Success)
                                 .state(StateId::Enabled, "loaded")
                                 .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                .unmapped("active_generation", serde_json::json!(active_generation))
                                 .unmapped("global_version", serde_json::json!(result.global_policy_version))
                                 .message(format!(
                                     "Policy reloaded successfully (global) [policy_hash:{} global_version:{}]",
@@ -499,6 +501,10 @@ impl ConfigRuntime {
                                     .status(StatusId::Success)
                                     .state(StateId::Enabled, "loaded")
                                     .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                    .unmapped(
+                                        "active_generation",
+                                        serde_json::json!(active_generation)
+                                    )
                                     .message(format!(
                                         "Policy reloaded successfully [policy_hash:{}]",
                                         result.policy_hash
@@ -520,6 +526,7 @@ impl ConfigRuntime {
                                 .status(StatusId::Success)
                                 .state(StateId::Enabled, "loaded")
                                 .unmapped("policy_hash", serde_json::json!(&result.policy_hash))
+                                .unmapped("active_generation", serde_json::json!(active_generation))
                                 .message(format!(
                                     "Policy reloaded successfully and fail-closed quarantine cleared [policy_hash:{}]",
                                     result.policy_hash
@@ -539,6 +546,7 @@ impl ConfigRuntime {
                                 "supervisor_middleware_service_count",
                                 serde_json::json!(result.supervisor_middleware_services.len())
                             )
+                            .unmapped("active_generation", serde_json::json!(active_generation))
                             .message(format!(
                                 "Supervisor policy runtime reloaded atomically [service_count:{}]",
                                 result.supervisor_middleware_services.len()
@@ -797,6 +805,7 @@ impl ConfigRuntime {
         reason: ProviderReadinessReason,
         revision: u64,
     ) {
+        let before = ctx.provider_credentials.installed_credential_versions();
         ctx.provider_readiness.credentials_failed(identity, reason);
         ocsf_emit!(ConfigStateChangeBuilder::new(ocsf_ctx())
             .severity(SeverityId::High)
@@ -806,6 +815,7 @@ impl ConfigRuntime {
             .build());
         ctx.provider_credentials
             .revoke_static_provider_environment(revision);
+        publish_credential_change(ctx, &before);
         endpoint_status::reset(
             ctx.endpoint_observation_tx.as_ref(),
             self.endpoint_policy.as_ref(),
@@ -831,6 +841,7 @@ impl ConfigRuntime {
             .build());
         ctx.provider_readiness
             .credentials_failed(identity, ProviderReadinessReason::CredentialInstallFailed);
+        let before = ctx.provider_credentials.installed_credential_versions();
         let revision = provider.provider_env_revision;
         // Repeat the rejected binding validation on the live state to
         // revoke static material and retain the fetched dynamic grants.
@@ -845,6 +856,7 @@ impl ConfigRuntime {
                 provider.non_secret_environment_keys,
                 provider.stable_placeholder_environment_keys,
             );
+        publish_credential_change(ctx, &before);
         endpoint_status::reset(
             ctx.endpoint_observation_tx.as_ref(),
             self.endpoint_policy.as_ref(),
@@ -905,7 +917,7 @@ impl ConfigRuntime {
         let desired_environment = EnvironmentIdentity::from_settings(&snapshot);
         let provider = if !snapshot.configuration_admitted {
             if let Some(routes) = &ctx.app_routes {
-                routes.suspend();
+                routes.reject_configuration(&snapshot);
             }
             if !self.reloads_gateway_policy {
                 return DeliveredResult {
@@ -1173,12 +1185,55 @@ impl ConfigRuntime {
 }
 
 pub async fn run_policy_poll_loop(ctx: PolicyPollLoopContext) -> Result<()> {
-    let client = openshell_core::grpc_client::CachedOpenShellClient::connect_with_credentials(
-        &ctx.gateway,
-        ctx.extension_credentials.clone(),
-    )
-    .await?;
+    let mut backoff = Duration::from_secs(1);
+    let client = loop {
+        match crate::grpc_attempt(
+            "Configuration gateway connection",
+            openshell_core::grpc_client::CachedOpenShellClient::connect_with_credentials(
+                &ctx.gateway,
+                ctx.extension_credentials.clone(),
+            ),
+        )
+        .await
+        {
+            Ok(client) => break client,
+            Err(error) if crate::is_retryable_error(&error) => {
+                warn!(
+                    %error,
+                    retry_in_secs = backoff.as_secs(),
+                    "Configuration gateway connection failed; retrying"
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(4));
+            }
+            Err(error) => return Err(error),
+        }
+    };
     run_policy_poll_loop_with_client(ctx, client).await
+}
+
+/// Provider credentials may have changed outside a policy reload. If any did
+/// since `before`, publish a generation of the unchanged policy, so open
+/// connections re-check the credentials they sent and those that sent a
+/// changed one close. A revocation that finds nothing left to revoke, as when
+/// a failed refresh repeats on every poll, publishes nothing.
+fn publish_credential_change(
+    ctx: &PolicyPollLoopContext,
+    before: &openshell_core::provider_credentials::InstalledCredentialVersions,
+) {
+    if ctx
+        .provider_credentials
+        .installed_credential_versions()
+        .same_credentials(before)
+    {
+        return;
+    }
+    if let Err(error) = ctx.engine.publish_credential_change() {
+        warn!(
+            error = %error,
+            "Provider credentials changed but open connections were not notified"
+        );
+    }
 }
 
 async fn report_runtime_configuration(
@@ -1229,10 +1284,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
     client: C,
 ) -> Result<()> {
     let mut config_apply_rx = ctx.config_apply_rx.take();
-    let _app_configuration = ctx
-        .app_routes
-        .clone()
-        .map(crate::app_listener::Routes::configuration_guard);
     let (status_sender, status_receiver) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(run_policy_status_reporter(
         client.clone(),
@@ -1324,7 +1375,10 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
                     runtime.settings = result.settings;
                     enqueue_policy_status(
                         &status_sender,
-                        PolicyStatusUpdate::initial_loaded(&candidate),
+                        PolicyStatusUpdate::initial_loaded(
+                            &candidate,
+                            ctx.engine.decision_generation(generation),
+                        ),
                     );
                     debug!(
                         config_revision = runtime.config_revision,
@@ -1367,13 +1421,7 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
         }
     }
 
-    // Accepted configurations must renew app routes before their freshness
-    // lease expires, including when a gateway uses polling instead of push.
-    let interval = if ctx.app_routes.is_some() {
-        Duration::from_secs(ctx.interval_secs).min(Duration::from_secs(5))
-    } else {
-        Duration::from_secs(ctx.interval_secs)
-    };
+    let interval = Duration::from_secs(ctx.interval_secs);
     loop {
         if let Some(updates) = config_push_updates.as_ref() {
             config_push_enabled = *updates.borrow();
@@ -1382,14 +1430,6 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             // The session's bootstrap supersedes a polled result that was
             // not reconciled yet.
             pending_result = None;
-            // A quiet push stream still has authenticated session freshness.
-            // Renew only installed, unexpired routes. Poll mode renews by
-            // successfully applying a complete configuration instead.
-            if ctx.supervisor_session_id.borrow().is_some()
-                && let Some(routes) = &ctx.app_routes
-            {
-                routes.renew();
-            }
             let delay = next_poll_delay(&ctx.extension_credentials, interval);
             tokio::select! {
                 changed = async {
@@ -1465,7 +1505,9 @@ async fn run_policy_poll_loop_with_client<C: PolicyGatewayClient>(
             }
         };
         if let Some(routes) = &ctx.app_routes {
-            if matches!(reconciled.outcome, ReconcileOutcome::Rejected(_)) {
+            if !result.configuration_admitted {
+                routes.reject_configuration(&result);
+            } else if matches!(reconciled.outcome, ReconcileOutcome::Rejected(_)) {
                 routes.suspend();
             } else {
                 routes.install(&result);
@@ -3513,6 +3555,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configuration_startup_recovers_when_gateway_becomes_available() {
+        let initial = settings_poll_result(
+            Some(proto_policy_fixture()),
+            1,
+            openshell_core::proto::PolicySource::Sandbox,
+        );
+        let (mut ctx, config_apply_tx, _push_tx) = push_session_poll_loop(&initial);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        ctx.gateway = ctx.gateway.with_url(format!("http://{address}"));
+        let task = tokio::spawn(run_policy_poll_loop(ctx));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!task.is_finished(), "a refused connection must be retried");
+        assert!(!config_apply_tx.is_closed());
+
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await
+                .unwrap();
+        });
+        // This transport-only gateway rejects polls. A complete pushed
+        // configuration must still apply after the connection recovers.
+        let applied = deliver_update(
+            &config_apply_tx,
+            config_update("after-startup-retry", &initial),
+        )
+        .await;
+        assert_eq!(applied.outcome, i32::from(ConfigApplyOutcome::Applied));
+        assert!(!task.is_finished());
+
+        task.abort();
+        let _ = task.await;
+        assert!(config_apply_tx.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn push_session_stops_polling_after_startup() {
         let initial = settings_poll_result(
             Some(proto_policy_fixture()),
@@ -3536,7 +3620,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn app_listener_caps_polling_interval_without_changing_disabled_behavior() {
+    async fn app_listener_preserves_configured_polling_interval() {
         for listener_enabled in [false, true] {
             let initial = settings_poll_result(
                 Some(proto_policy_fixture()),
@@ -3561,7 +3645,7 @@ mod tests {
                 for _ in 0..8 {
                     tokio::task::yield_now().await;
                 }
-                let expected = 1 + if listener_enabled { step } else { step / 12 };
+                let expected = 1 + step / 12;
                 assert_eq!(
                     poll_calls.load(Ordering::SeqCst),
                     expected,
@@ -4284,5 +4368,142 @@ mod tests {
         assert_eq!(result.outcome, ConfigApplyOutcome::Applied);
         assert!(runtime.middleware_services.is_empty());
         assert!(ctx.extension_credentials.get("removed-guard").is_none());
+    }
+
+    /// Revoking provider credentials publishes a policy generation,
+    /// so open connections wake and re-check the credentials they sent. Covers
+    /// each revocation path: an unavailable environment, bindings that fail
+    /// validation, and a snapshot for another revision. Successful installs
+    /// publish one too; see `stream_provider_rotation_rebinds_policy_generation`.
+    #[tokio::test]
+    async fn provider_credential_revocation_publishes_a_policy_generation() {
+        use openshell_core::proto::{ConfigApplyOutcome, PolicySource};
+
+        let initial = settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        let mut ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        let (client, _polls, _reports) = scripted_policy_gateway();
+        let mut runtime = started_runtime(&ctx, &initial);
+        for (revision, snapshot_revision, readiness_reason, classification, expected_code) in [
+            (
+                2,
+                2,
+                ProviderReadinessReason::UnsupportedSupervisor,
+                openshell_core::proto::ProviderEnvironmentValueClassification::NonSecret,
+                "provider_environment_unavailable",
+            ),
+            (
+                3,
+                3,
+                ProviderReadinessReason::Unspecified,
+                openshell_core::proto::ProviderEnvironmentValueClassification::Unspecified,
+                "invalid_provider_environment",
+            ),
+            (
+                4,
+                5,
+                ProviderReadinessReason::Unspecified,
+                openshell_core::proto::ProviderEnvironmentValueClassification::NonSecret,
+                "provider_environment_mismatch",
+            ),
+        ] {
+            ctx.provider_credentials = initial_provider_credentials(
+                static_provider_environment(1, Some("initial")),
+                &ctx.provider_readiness,
+            );
+            let mut desired = initial.clone();
+            desired.provider_env_revision = revision;
+            let mut snapshot = provider_snapshot_for(&desired, "REGION", "west");
+            snapshot.provider_env_revision = snapshot_revision;
+            snapshot.readiness_reason = readiness_reason.into();
+            snapshot.values[0].classification = classification.into();
+            let before = ctx.engine.current_generation();
+
+            let result = runtime
+                .apply_delivered_sandbox(&ctx, &client, desired, snapshot)
+                .await;
+
+            assert_eq!(
+                result.outcome,
+                ConfigApplyOutcome::FailedRetainedLastKnownGood
+            );
+            assert_eq!(result.failure.as_ref().unwrap().code, expected_code);
+            assert!(
+                ctx.provider_credentials.resolver().is_none(),
+                "{expected_code}: static credentials must be revoked"
+            );
+            assert!(
+                ctx.engine.current_generation() > before,
+                "{expected_code}: revocation must publish a generation"
+            );
+        }
+    }
+
+    /// A revocation that finds no credential left to revoke, as
+    /// when the same failed provider refresh repeats on every poll, publishes
+    /// no generation, so open connections are not re-checked each time.
+    #[tokio::test]
+    async fn repeated_provider_credential_revocation_publishes_no_further_generation() {
+        use openshell_core::proto::{ConfigApplyOutcome, PolicySource};
+
+        let initial = settings_poll_result(Some(proto_policy_fixture()), 1, PolicySource::Sandbox);
+        let engine =
+            Arc::new(OpaEngine::from_proto(&proto_policy_fixture()).expect("build OPA engine"));
+        let mut ctx = policy_poll_test_context(
+            engine,
+            LoadedPolicyOrigin::Gateway {
+                revision: Some(LoadedPolicyRevision::from_snapshot(&initial)),
+                has_last_valid_policy: true,
+            },
+            default_middleware_connector(),
+        );
+        ctx.provider_credentials = initial_provider_credentials(
+            static_provider_environment(1, Some("initial")),
+            &ctx.provider_readiness,
+        );
+        let (client, _polls, _reports) = scripted_policy_gateway();
+        let mut runtime = started_runtime(&ctx, &initial);
+        let unavailable = |revision| {
+            let mut desired = initial.clone();
+            desired.provider_env_revision = revision;
+            let mut snapshot = provider_snapshot_for(&desired, "REGION", "west");
+            snapshot.readiness_reason = ProviderReadinessReason::UnsupportedSupervisor.into();
+            (desired, snapshot)
+        };
+        let (desired, snapshot) = unavailable(2);
+        let first = runtime
+            .apply_delivered_sandbox(&ctx, &client, desired, snapshot)
+            .await;
+        assert_eq!(
+            first.outcome,
+            ConfigApplyOutcome::FailedRetainedLastKnownGood
+        );
+        assert!(ctx.provider_credentials.resolver().is_none());
+        let after_first = ctx.engine.current_generation();
+
+        for revision in [3, 4] {
+            let (desired, snapshot) = unavailable(revision);
+            let result = runtime
+                .apply_delivered_sandbox(&ctx, &client, desired, snapshot)
+                .await;
+
+            assert_eq!(
+                result.outcome,
+                ConfigApplyOutcome::FailedRetainedLastKnownGood
+            );
+            assert_eq!(
+                result.failure.as_ref().unwrap().code,
+                "provider_environment_unavailable"
+            );
+            assert_eq!(ctx.engine.current_generation(), after_first);
+        }
     }
 }

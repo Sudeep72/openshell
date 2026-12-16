@@ -35,12 +35,12 @@ use miette::Result;
 use openshell_core::proto::supervisor_host::v1::supervisor_host_client::SupervisorHostClient;
 use openshell_core::proto::supervisor_host::v1::{
     AssignmentSnapshot, HostGatewayMessage, HostHeartbeat, HostHello, HostMessage, HostStatus,
-    PoolMember, SandboxInstanceAssignment, SandboxInstanceTakeover, host_gateway_message,
-    host_message,
+    PoolMember, RouteLookup, RouteOwner, SandboxInstanceAssignment, SandboxInstanceTakeover,
+    host_gateway_message, host_message,
 };
 use openshell_extension_core::BearerTokenSlot;
 use openshell_sandbox_backend::BoundaryTakeover;
-use openshell_sandbox_backend::runtime_routed::RuntimeRouter;
+use openshell_sandbox_backend::runtime_routed::{ResolveRoute, RuntimeRouter};
 use openshell_supervisor_control::{
     PoolLimits, SandboxInstancePhaseReport, SandboxInstanceRegistration,
     SandboxInstanceStatusReport,
@@ -78,6 +78,85 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// Host-to-gateway messages queued before the stream applies backpressure.
 const OUTBOUND_QUEUE: usize = 16;
+/// Routes whose owner the host asks the gateway for at once.
+const MAX_ROUTE_LOOKUPS: usize = 64;
+
+/// Asks the gateway that accepts the host's stream where a route this member
+/// does not own is supervised.
+#[derive(Default)]
+struct RouteLookups {
+    /// The accepted stream's outbound queue.
+    stream: Mutex<Option<tokio::sync::mpsc::Sender<HostMessage>>>,
+    /// Connections waiting for each route's owner.
+    waiting: Mutex<
+        std::collections::HashMap<String, Vec<tokio::sync::oneshot::Sender<Option<SocketAddr>>>>,
+    >,
+}
+
+impl RouteLookups {
+    /// Send lookups on `stream`, or on none. Lookups sent on an earlier
+    /// stream are never answered, so their callers resolve no owner.
+    fn connect(&self, stream: Option<tokio::sync::mpsc::Sender<HostMessage>>) {
+        *self
+            .stream
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = stream;
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    fn answer(&self, owner: RouteOwner) {
+        let waiters = self
+            .waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&owner.route);
+        let address = owner.runtime_address.parse().ok();
+        for waiter in waiters.into_iter().flatten() {
+            let _ = waiter.send(address);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ResolveRoute for RouteLookups {
+    async fn owner(&self, route: &str) -> Option<SocketAddr> {
+        let (waiter, answer) = tokio::sync::oneshot::channel();
+        {
+            let mut waiting = self
+                .waiting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(waiters) = waiting.get_mut(route) {
+                waiters.push(waiter);
+            } else {
+                if waiting.len() >= MAX_ROUTE_LOOKUPS {
+                    return None;
+                }
+                let stream = self
+                    .stream
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()?;
+                // Half the queue stays free for heartbeats and status reports.
+                if stream.capacity() <= OUTBOUND_QUEUE / 2 {
+                    return None;
+                }
+                stream
+                    .try_send(HostMessage {
+                        payload: Some(host_message::Payload::RouteLookup(RouteLookup {
+                            route: route.to_string(),
+                        })),
+                    })
+                    .ok()?;
+                waiting.insert(route.to_string(), vec![waiter]);
+            }
+        }
+        answer.await.ok().flatten()
+    }
+}
 
 /// How a host notices a silent gateway and paces its reconnects: it must
 /// reach a responsive gateway replica well before its membership record
@@ -186,6 +265,10 @@ pub struct SharedHost {
     app_listener: Option<crate::app_listener::HostHandle>,
     host: SandboxInstanceHost,
     router: Arc<RuntimeRouter>,
+    route_lookups: Arc<RouteLookups>,
+    /// Capacity reserved for physical runtimes that have no sandbox yet.
+    prepared: Mutex<BTreeMap<String, PreparedRuntime>>,
+    prepared_changes: watch::Sender<u64>,
     gateway_endpoint: String,
     removal_grace: Duration,
     attach_request_timeout: Duration,
@@ -227,6 +310,11 @@ pub struct SharedHost {
     /// Lets tests stall reconciliations and see how many run at once.
     #[cfg(test)]
     reconcile_probe: ReconcileProbe,
+}
+
+struct PreparedRuntime {
+    registration: openshell_supervisor_control::PreparedRuntimeRegistration,
+    route: Arc<openshell_sandbox_backend::runtime_routed::RouteRegistration>,
 }
 
 /// Stalls the next reconciliation until released, and records how many ran
@@ -305,10 +393,15 @@ impl SharedHost {
         let host = SandboxInstanceHost::new(config.instance_root)?;
         let router = RuntimeRouter::bind(config.runtime_listen)
             .map_err(|error| miette::miette!("{error}"))?;
+        let route_lookups = Arc::new(RouteLookups::default());
+        router.set_resolver(route_lookups.clone());
         Ok(Arc::new(Self {
             app_listener,
             host,
             router,
+            route_lookups,
+            prepared: Mutex::new(BTreeMap::new()),
+            prepared_changes: watch::Sender::new(0),
             gateway_endpoint: config.gateway_endpoint,
             removal_grace: config.removal_grace,
             attach_request_timeout: config.attach_request_timeout,
@@ -352,14 +445,23 @@ impl SharedHost {
         );
         self.leaving.send_replace(true);
         let mut changes = self.host.changes();
+        let mut prepared_changes = self.prepared_changes.subscribe();
         let mut connected = self.gateway_connected.subscribe();
         // Only a gateway that hears the announcement moves the instances; one
         // that stops hearing from this member takes them over after the
         // membership TTL instead.
         let drained = tokio::time::timeout(limit, async {
-            while !self.host.list().is_empty() && *connected.borrow_and_update() {
+            while (!self.host.list().is_empty()
+                || !self
+                    .prepared
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty())
+                && *connected.borrow_and_update()
+            {
                 tokio::select! {
                     hosted = changes.changed() => if hosted.is_err() { return },
+                    prepared = prepared_changes.changed() => if prepared.is_err() { return },
                     gateway = connected.changed() => if gateway.is_err() { return },
                 }
             }
@@ -377,6 +479,11 @@ impl SharedHost {
     /// relinquished to the members that take them over, and their workloads
     /// keep running.
     pub async fn shut_down(&self) {
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.prepared_changes.send_modify(|revision| *revision += 1);
         self.host.relinquish_all().await;
     }
 
@@ -396,14 +503,73 @@ impl SharedHost {
         fingerprint: [u8; 32],
         takeover: Result<Option<BoundaryTakeover>, ControlError>,
     ) -> Result<SandboxInstanceAdmitted, ControlError> {
+        let route = registration.route.clone();
+        {
+            let prepared = self
+                .prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(prepared) = prepared.get(&route) {
+                prepared
+                    .registration
+                    .validate_activation(&registration)
+                    .map_err(|error| ControlError::Invalid(error.to_string()))?;
+            }
+        }
         let admission = SandboxInstanceAdmission {
             key: registration.route.clone(),
             fingerprint,
             sandbox_id: registration.sandbox_id.clone(),
         };
-        self.host.admit(admission, |dir| {
+        let outcome = self.host.admit(admission, |dir| {
             self.instance_launch(registration, takeover?, dir)
-        })
+        });
+        if outcome.is_ok() {
+            // The backend now owns the same route registration. Dropping the
+            // reservation releases no capacity and closes no connection.
+            self.prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&route);
+            self.prepared_changes.send_modify(|revision| *revision += 1);
+        }
+        outcome
+    }
+
+    fn prepare(
+        &self,
+        assignment: &SandboxInstanceAssignment,
+    ) -> Result<SandboxInstanceAdmitted, ControlError> {
+        let registration =
+            openshell_supervisor_control::PreparedRuntimeRegistration::from_assignment(assignment)
+                .map_err(|error| ControlError::Invalid(error.to_string()))?;
+        if self.host.status(&registration.route).is_some() {
+            return Err(ControlError::Conflict);
+        }
+        let mut prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = prepared.get(&registration.route) {
+            return if existing.registration == registration {
+                Ok(SandboxInstanceAdmitted::Unchanged)
+            } else {
+                Err(ControlError::Conflict)
+            };
+        }
+        let route = self
+            .router
+            .register(&registration.route, &registration.runtime_descriptor.tls)
+            .map_err(|error| ControlError::Invalid(error.to_string()))?;
+        prepared.insert(
+            registration.route.clone(),
+            PreparedRuntime {
+                registration,
+                route,
+            },
+        );
+        self.prepared_changes.send_modify(|revision| *revision += 1);
+        Ok(SandboxInstanceAdmitted::Created)
     }
 
     /// Admit one assignment of a pool snapshot for its ownership term.
@@ -449,7 +615,13 @@ impl SharedHost {
     /// Status of one hosted sandbox instance.
     #[must_use]
     pub fn status(&self, route: &str) -> Option<SandboxInstanceStatusReport> {
-        self.host.status(route)
+        self.host.status(route).or_else(|| {
+            self.prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(route)
+                .map(|runtime| prepared_report(route, runtime.route.has_parked_connection()))
+        })
     }
 
     /// Status of every hosted sandbox instance. An assignment of the latest
@@ -476,6 +648,26 @@ impl SharedHost {
                 !rejected.contains_key(&hosted.route) && !deferred.contains_key(&hosted.route)
             })
             .collect::<Vec<_>>();
+        // Admission publishes the active instance before releasing its
+        // prepared entry. A concurrent report must describe that route once.
+        let active_routes = reports
+            .iter()
+            .map(|report| report.route.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        reports.extend(
+            self.prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|(route, _)| {
+                    !rejected.contains_key(*route)
+                        && !deferred.contains_key(*route)
+                        && !active_routes.contains(*route)
+                })
+                .map(|(route, runtime)| {
+                    prepared_report(route, runtime.route.has_parked_connection())
+                }),
+        );
         reports.extend(rejected.values().cloned());
         reports.extend(deferred.values().cloned());
         reports
@@ -490,6 +682,11 @@ impl SharedHost {
 
     /// Stop one sandbox instance, delete its private files, and forget it.
     pub async fn remove(&self, route: &str) -> Option<SandboxInstanceStatusReport> {
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(route);
+        self.prepared_changes.send_modify(|revision| *revision += 1);
         self.host.remove(route, self.removal_grace).await
     }
 
@@ -534,30 +731,28 @@ impl SharedHost {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             snapshot.stop_routes.iter().cloned().collect();
-        // Runtimes that reach this member for an instance another member
-        // supervises are redirected there.
-        let owners = snapshot
-            .route_directory
-            .iter()
-            .filter_map(|entry| {
-                let address = entry.runtime_address.parse().ok();
-                if address.is_none() {
-                    tracing::warn!(route = %entry.route, "ignoring a malformed route directory address");
-                }
-                Some((entry.route.clone(), address?))
-            })
-            .collect();
-        self.router
-            .set_directory(Some(self.pool.runtime_address), owners);
         // Owned instances the gateway could not describe yet are kept as they
         // are: neither started, released, nor stopped.
         routes.extend(snapshot.keep_routes.iter().cloned());
-        let hosted = self
+        // Runtimes that reach this member for any other route are redirected
+        // to the owner the gateway names.
+        self.router.set_owned(
+            Some(self.pool.runtime_address),
+            routes.iter().cloned().collect(),
+        );
+        let mut hosted = self
             .host
             .list()
             .into_iter()
             .map(|status| status.route)
             .collect::<std::collections::BTreeSet<_>>();
+        hosted.extend(
+            self.prepared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .keys()
+                .cloned(),
+        );
         let (admitted, unstarted) =
             within_capacity(snapshot, &hosted, self.limits.max_instances_per_member());
         if !unstarted.is_empty() {
@@ -574,7 +769,11 @@ impl SharedHost {
         let mut rejected = BTreeMap::new();
         let mut deferred = BTreeMap::new();
         for assignment in admitted {
-            let outcome = self.admit_pool_assignment(assignment).await;
+            let outcome = if assignment.prepared {
+                self.prepare(assignment)
+            } else {
+                self.admit_pool_assignment(assignment).await
+            };
             match outcome {
                 Ok(SandboxInstanceAdmitted::Created) => {
                     let route = &assignment.route;
@@ -683,6 +882,11 @@ impl SharedHost {
         let Some(desired) = desired else {
             return;
         };
+        self.prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|route, _| desired.contains(route));
+        self.prepared_changes.send_modify(|revision| *revision += 1);
         let withdrawn = self
             .host
             .list()
@@ -794,6 +998,9 @@ impl SharedHost {
                 .as_bytes(),
         )
         .map_err(failure)?;
+        let additional_ca_bundle =
+            write_additional_ca_bundle(dir, registration.additional_ca_bundle.as_deref())
+                .map_err(failure)?;
         let trust_dir = dir.join("trust");
         crate::sandbox_instance_host::prepare_private_dir(&trust_dir).map_err(failure)?;
         let ssh_socket = dir.join("ssh.sock");
@@ -801,7 +1008,7 @@ impl SharedHost {
             app_router: self
                 .app_listener
                 .as_ref()
-                .map(crate::app_listener::HostHandle::leased_router),
+                .map(crate::app_listener::HostHandle::router),
             command: main_process.command,
             workdir: registration.workdir,
             timeout_secs: 0,
@@ -818,11 +1025,10 @@ impl SharedHost {
             ssh_socket_path: Some(ssh_socket.to_string_lossy().into_owned()),
             shared_ssh_socket: false,
             // The Kubernetes driver refuses the gateway topology when an
-            // upstream proxy is configured,
-            // and it configures no extra CA for dedicated supervisors.
+            // upstream proxy is configured.
             upstream_proxy_args:
                 openshell_supervisor_network::upstream_proxy::UpstreamProxyArgs::default(),
-            additional_ca_bundle: None,
+            additional_ca_bundle,
             policy_dns_ipv6_egress: self.policy_dns_ipv6_egress,
             nat64_prefixes: self.nat64_prefixes.clone(),
             backend_descriptor: descriptor,
@@ -849,15 +1055,20 @@ impl SharedHost {
             otlp_agent_endpoint: None,
             otlp_agent_protocol: openshell_core::sandbox_env::OtlpProtocol::Grpc,
         };
-        crate::sandbox_instance_host::sandbox_instance_launch(
-            Box::new(crate::backend_setup::RoutedBackendSetup::new(
-                self.router.clone(),
-                registration.route,
-            )),
-            config,
-            dir,
-        )
-        .map_err(failure)
+        let mut setup = crate::backend_setup::RoutedBackendSetup::new(
+            self.router.clone(),
+            registration.route.clone(),
+        );
+        if let Some(prepared) = self
+            .prepared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&registration.route)
+        {
+            setup = setup.with_prepared_route(prepared.route.clone());
+        }
+        crate::sandbox_instance_host::sandbox_instance_launch(Box::new(setup), config, dir)
+            .map_err(failure)
     }
 }
 
@@ -956,6 +1167,17 @@ fn write_private_file(_path: &Path, _contents: &[u8]) -> Result<()> {
     Err(miette::miette!("shared supervision requires a Unix host"))
 }
 
+/// Write the instance's additional CA bundle into `dir`, returning the path
+/// the network supervisor reads it from.
+fn write_additional_ca_bundle(dir: &Path, pem: Option<&str>) -> Result<Option<String>> {
+    let Some(pem) = pem else {
+        return Ok(None);
+    };
+    let path = dir.join("additional-ca.pem");
+    write_private_file(&path, pem.as_bytes())?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
 /// How the host reaches the gateway's supervisor host service.
 pub struct GatewayLink {
     /// Gateway gRPC endpoint; must be `https`, since the supervisor token is
@@ -968,9 +1190,32 @@ pub struct GatewayLink {
     pub token_file: PathBuf,
     /// Sizes the stream's message bounds; the host's limits.
     pub limits: PoolLimits,
+    /// File holding this Pod's projected `ServiceAccount` token, which proves
+    /// to the gateway that the supervisor token's holder is a supervisor Pod.
+    /// Re-read on every connection attempt, as the kubelet rotates it.
+    pub identity_token_file: Option<PathBuf>,
 }
 
 impl GatewayLink {
+    fn read_identity_token(&self) -> Result<Option<tonic::metadata::AsciiMetadataValue>> {
+        use miette::{IntoDiagnostic as _, WrapErr as _};
+
+        let Some(path) = &self.identity_token_file else {
+            return Ok(None);
+        };
+        let contents = std::fs::read_to_string(path)
+            .into_diagnostic()
+            .wrap_err_with(|| format!("read identity token {}", path.display()))?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(miette::miette!("the identity token file is empty"));
+        }
+        token
+            .parse()
+            .map(Some)
+            .map_err(|_| miette::miette!("the identity token is not a valid header value"))
+    }
+
     /// Read the current supervisor token. A missing, empty, malformed, or
     /// already expired token is an error; the gateway keeps the file fresh,
     /// so the caller retries later.
@@ -1070,6 +1315,9 @@ impl GatewayConnector for GatewayLink {
             let token = self
                 .read_token()
                 .map_err(|error| format!("no usable supervisor token: {error}"))?;
+            let identity_token = self
+                .read_identity_token()
+                .map_err(|error| format!("no usable identity token: {error}"))?;
             let connect = openshell_core::grpc_client::connect_gateway_channel(endpoint);
             let channel = tokio::time::timeout_at(deadline, connect)
                 .await
@@ -1078,7 +1326,15 @@ impl GatewayConnector for GatewayLink {
             let mut client = SupervisorHostClient::with_interceptor(channel, token.interceptor())
                 .max_decoding_message_size(self.limits.max_gateway_message_bytes())
                 .max_encoding_message_size(self.limits.max_host_message_bytes());
-            let attach = client.attach(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            let mut request =
+                tonic::Request::new(tokio_stream::wrappers::ReceiverStream::new(outbound));
+            if let Some(identity_token) = identity_token {
+                request.metadata_mut().insert(
+                    openshell_supervisor_control::HOST_IDENTITY_TOKEN_HEADER,
+                    identity_token,
+                );
+            }
+            let attach = client.attach(request);
             let response = tokio::time::timeout_at(deadline, attach)
                 .await
                 .map_err(|_| {
@@ -1130,6 +1386,10 @@ async fn attach_with(
     loop {
         connection_epoch += 1;
         let hello = HostHello {
+            app_listener_port: host
+                .app_listener
+                .as_ref()
+                .map_or(0, |listener| u32::from(listener.bound_port())),
             instance_id: instance_id.clone(),
             connection_epoch,
             member: Some(PoolMember {
@@ -1161,7 +1421,10 @@ async fn attach_with(
                     hops = 0;
                 }
                 hops += 1;
-                stay = false;
+                // An established gateway has selected a handoff destination
+                // using fleet load. Do not let the target's older placement
+                // snapshot bounce us elsewhere and move child sessions twice.
+                stay = accepted;
                 redial = Some(peer_endpoint);
                 continue;
             }
@@ -1374,9 +1637,19 @@ impl Drop for ReconcilerHandle {
     }
 }
 
+fn prepared_report(route: &str, connected: bool) -> SandboxInstanceStatusReport {
+    SandboxInstanceStatusReport {
+        route: route.to_string(),
+        sandbox_id: String::new(),
+        phase: SandboxInstancePhaseReport::Prepared,
+        ready: connected,
+    }
+}
+
 /// The assignments of `snapshot` a host admits, and the routes it leaves
-/// unstarted. Hosted instances the snapshot assigns or keeps stay; new ones
-/// are admitted in route order while fewer than `max_instances` would run.
+/// unstarted. Hosted instances and preparations the snapshot assigns or keeps
+/// stay; new ones are admitted in route order while fewer than `max_instances`
+/// slots would be occupied.
 fn within_capacity<'a>(
     snapshot: &'a AssignmentSnapshot,
     hosted: &std::collections::BTreeSet<String>,
@@ -1474,7 +1747,7 @@ async fn run_stream(
     let mut inbound = match opened {
         Ok(inbound) => inbound,
         Err(error) => {
-            tracing::warn!(%error, "could not open the supervisor host stream");
+            tracing::warn!("could not open the supervisor host stream: {error}");
             return lost(false);
         }
     };
@@ -1503,7 +1776,7 @@ async fn run_stream(
                 let payload = match message {
                     Some(Ok(message)) => message.payload,
                     Some(Err(status)) => {
-                        tracing::warn!(%status, "gateway assignment stream failed");
+                        tracing::warn!("gateway assignment stream failed: {status}");
                         break lost(accepted);
                     }
                     None => break lost(accepted),
@@ -1514,6 +1787,8 @@ async fn run_stream(
                         accepted = true;
                         host.gateway_connected.send_replace(true);
                         host.gateway_home.send_replace(Some(accepted_message.peer_endpoint.clone()));
+                        host.route_lookups
+                            .connect(accepted_message.route_lookups.then(|| tx.clone()));
                         tracing::info!(session = %accepted_message.session_id, "gateway accepted the supervisor host");
                         // A pool gateway detects failed members by silence,
                         // so it asks for more frequent heartbeats.
@@ -1552,6 +1827,7 @@ async fn run_stream(
                         received_revision = snapshot.revision;
                         reconciler.submit(stream, snapshot);
                     }
+                    Some(host_gateway_message::Payload::RouteOwner(owner)) => host.route_lookups.answer(owner),
                     Some(host_gateway_message::Payload::Heartbeat(_)) | None => {}
                 }
             }
@@ -1608,6 +1884,13 @@ async fn run_stream(
                 if !send(beat, send_deadline(last_heard)).await {
                     break lost(accepted);
                 }
+                // A parked TLS stream can connect or close without an instance
+                // lifecycle transition. Sample those observations on the existing
+                // heartbeat cadence; the gateway persists only changed reports.
+                let has_prepared = !host.prepared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty();
+                if accepted && has_prepared && !send(status_message(host, applied_revision), send_deadline(last_heard)).await {
+                    break lost(accepted);
+                }
                 // Deferred admissions and withdrawn instances whose cleanup
                 // failed are retried at the heartbeat cadence, never
                 // concurrently with a snapshot.
@@ -1617,10 +1900,14 @@ async fn run_stream(
             }
         }
     };
+    host.route_lookups.connect(None);
     host.gateway_connected.send_replace(false);
     host.gateway_home.send_replace(None);
     end
 }
+
+#[cfg(test)]
+mod prepared_tests;
 
 // Hosted sandbox instances require a Unix host.
 #[cfg(all(test, unix))]
@@ -1639,6 +1926,7 @@ mod tests {
     #[test]
     fn capacity_admits_new_instances_only_up_to_the_configured_cap() {
         let assignment = |route: &str| SandboxInstanceAssignment {
+            prepared: false,
             sandbox_id: route.to_string(),
             route: route.to_string(),
             generation: "generation".to_string(),
@@ -1670,8 +1958,32 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn additional_ca_bundle_is_written_privately_only_when_present() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(write_additional_ca_bundle(dir.path(), None).unwrap(), None);
+        assert!(!dir.path().join("additional-ca.pem").exists());
+
+        let pem = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n";
+        let path = write_additional_ca_bundle(dir.path(), Some(pem))
+            .unwrap()
+            .expect("a bundle yields a path");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pem);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     /// A hosted instance whose stop path reports on `stopped`.
-    fn admit_supervising(host: &SharedHost, route: &str, stopped: tokio::sync::mpsc::Sender<()>) {
+    pub(super) fn admit_supervising(
+        host: &SharedHost,
+        route: &str,
+        stopped: tokio::sync::mpsc::Sender<()>,
+    ) {
         let bindings = crate::SandboxInstanceBindings {
             gateway_credentials:
                 openshell_core::grpc_client::GatewayCredentials::from_gateway_token(
@@ -2050,6 +2362,7 @@ mod tests {
             generation: "generation".to_string(),
             launch_material: b"{}".to_vec(),
             takeover: None,
+            prepared: false,
         };
         let mut instances = vec![assignment(hosted_route.to_string())];
         instances.extend(
@@ -2063,17 +2376,34 @@ mod tests {
             pool: true,
             instances,
             stop_routes: vec![stopped_route.to_string()],
-            route_directory: vec![openshell_core::proto::supervisor_host::v1::RouteOwner {
-                route: elsewhere.to_string(),
-                runtime_address: owner.to_string(),
-            }],
             ..AssignmentSnapshot::default()
         })
         .await
         .expect("an oversized snapshot is applied, not refused");
+        // The gateway names the owner of a route this member does not own.
+        let (lookups, mut asked) = tokio::sync::mpsc::channel(OUTBOUND_QUEUE);
+        host.route_lookups.connect(Some(lookups));
+        let gateway = {
+            let host = host.clone();
+            tokio::spawn(async move {
+                while let Some(HostMessage {
+                    payload: Some(host_message::Payload::RouteLookup(lookup)),
+                }) = asked.recv().await
+                {
+                    host.route_lookups.answer(RouteOwner {
+                        runtime_address: if lookup.route == elsewhere {
+                            owner.to_string()
+                        } else {
+                            String::new()
+                        },
+                        route: lookup.route,
+                    });
+                }
+            })
+        };
 
-        // The listed stop ran, the hosted instance stays, and the directory
-        // redirects runtimes of routes owned elsewhere.
+        // The listed stop ran, the hosted instance stays, and runtimes of
+        // routes owned elsewhere are redirected to the owner.
         assert_eq!(stops.try_recv(), Ok(()));
         assert!(host.status(stopped_route).is_none());
         assert_eq!(
@@ -2091,6 +2421,8 @@ mod tests {
                 .unwrap(),
             openshell_sandbox_backend::runtime_routed::RouteReply::Redirect(owner)
         );
+        host.route_lookups.connect(None);
+        gateway.abort();
         // Only up to capacity was attempted: the hosted instance and all but
         // the last new one in route order; the last stays unstarted.
         let rejected = host.rejected.lock().unwrap().clone();
@@ -2100,6 +2432,55 @@ mod tests {
         assert!(rejected.contains_key("rt-new-0000-0123456789"));
         assert!(host.list().iter().all(|status| status.route != last));
         host.shut_down().await;
+    }
+
+    #[tokio::test]
+    async fn route_lookups_share_one_request_and_never_crowd_the_stream() {
+        let lookups = Arc::new(RouteLookups::default());
+        assert_eq!(lookups.owner("rt-a").await, None, "no stream, no owner");
+
+        let (stream, mut sent) = tokio::sync::mpsc::channel(OUTBOUND_QUEUE);
+        lookups.connect(Some(stream.clone()));
+        let first = tokio::spawn({
+            let lookups = lookups.clone();
+            async move { lookups.owner("rt-a").await }
+        });
+        let second = tokio::spawn({
+            let lookups = lookups.clone();
+            async move { lookups.owner("rt-a").await }
+        });
+        let asked = sent.recv().await.expect("a lookup is sent");
+        assert!(matches!(
+            asked.payload,
+            Some(host_message::Payload::RouteLookup(RouteLookup { ref route })) if route == "rt-a"
+        ));
+        while lookups.waiting.lock().unwrap().get("rt-a").map(Vec::len) != Some(2) {
+            tokio::task::yield_now().await;
+        }
+        assert!(sent.try_recv().is_err(), "the same route is asked once");
+        let owner: SocketAddr = "10.0.0.2:5500".parse().unwrap();
+        lookups.answer(RouteOwner {
+            route: "rt-a".to_string(),
+            runtime_address: owner.to_string(),
+        });
+        assert_eq!(first.await.unwrap(), Some(owner));
+        assert_eq!(second.await.unwrap(), Some(owner));
+
+        // A lookup the stream would have to queue behind heartbeats is not sent.
+        for _ in 0..=OUTBOUND_QUEUE / 2 {
+            stream.try_send(HostMessage::default()).unwrap();
+        }
+        assert_eq!(lookups.owner("rt-b").await, None);
+        while sent.try_recv().is_ok() {}
+
+        // Dropping the stream releases lookups it will never answer.
+        let pending = tokio::spawn({
+            let lookups = lookups.clone();
+            async move { lookups.owner("rt-c").await }
+        });
+        sent.recv().await.expect("a lookup is sent");
+        lookups.connect(None);
+        assert_eq!(pending.await.unwrap(), None);
     }
 
     /// How one connection attempt to a [`FakeGateway`] goes.
@@ -2187,6 +2568,7 @@ mod tests {
                     nanos: 0,
                 }),
                 peer_endpoint: peer_endpoint.to_string(),
+                route_lookups: true,
             },
         ))
     }
@@ -2318,6 +2700,47 @@ mod tests {
             }
         });
         (reported, gateway)
+    }
+
+    /// A replica that predates lookups ends the stream on one, so the host
+    /// asks only replicas that accept with `route_lookups`.
+    #[tokio::test(start_paused = true)]
+    async fn route_lookups_go_only_to_a_gateway_that_answers_them() {
+        for answers in [false, true] {
+            let (host, _gateway, mut streams, _root) = attach_pool_host(vec![Attempt::Now]);
+            let mut stream = streams.recv().await.unwrap();
+            assert!(is_hello(stream.outbound.recv().await));
+            let mut accepted = accepted();
+            if let Some(host_gateway_message::Payload::Accepted(message)) = &mut accepted.payload {
+                message.route_lookups = answers;
+            }
+            stream.inbound.send(Ok(accepted)).await.unwrap();
+            assert!(next_status(&mut stream.outbound).await.is_some());
+
+            let lookup = tokio::spawn({
+                let host = host.clone();
+                async move { host.route_lookups.owner("rt-elsewhere-0123456789").await }
+            });
+            if answers {
+                loop {
+                    match stream.outbound.recv().await.and_then(|m| m.payload) {
+                        Some(host_message::Payload::RouteLookup(_)) => break,
+                        Some(_) => {}
+                        None => panic!("the stream ended before a lookup was sent"),
+                    }
+                }
+                lookup.abort();
+            } else {
+                assert_eq!(lookup.await.unwrap(), None);
+                while let Ok(message) = stream.outbound.try_recv() {
+                    assert!(!matches!(
+                        message.payload,
+                        Some(host_message::Payload::RouteLookup(_))
+                    ));
+                }
+            }
+            host.shut_down().await;
+        }
     }
 
     /// The part of the reconnect budget the host itself spends: everything
@@ -2546,7 +2969,7 @@ mod tests {
         let mut third = streams.recv().await.unwrap();
         assert_eq!(third.endpoint.as_deref(), Some("https://gw-c:8443"));
         assert_eq!(third.at, handed_off);
-        assert!(accepts_redirect(third.outbound.recv().await));
+        assert!(!accepts_redirect(third.outbound.recv().await));
     }
 
     /// A replica that keeps writing but stops reading fills the host's

@@ -189,11 +189,11 @@
     "9: opa.rs::l7_mcp_denial_reason_matches_request_path_and_protocol/MCP tools/list / request": "allow"
   },
   "Overlapping glob and host-less allowed_ips": {
-    "0: overlap public outside allowlist / destination": "rejected",
-    "1: overlap private inside allowlist / destination": {
+    "0: overlap public outside allowlist / destination": {
       "cedar": "rejected",
       "yaml": "admitted"
     },
+    "1: overlap private inside allowlist / destination": "rejected",
     "2: overlap host-less only / destination": "admitted"
   },
   "Overlapping policy outputs": {
@@ -354,7 +354,7 @@
     "0: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses / transparent-open": "RelayReady/203.0.113.8:5432/correlated",
     "1: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses plain L4 control / transparent-open": "RelayReady/203.0.113.8:80/correlated",
     "2: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses other binary / transparent-open": "Denied(PolicyDenied)",
-    "3: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses undeclared port / transparent-open": "Denied(InvalidDestination)",
+    "3: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses undeclared port / transparent-open": "Denied(PolicyDenied)",
     "4: proxy.rs::staged_transparent_open_dials_only_pinned_policy_dns_addresses undeclared name / transparent-open": "Denied(PolicyDenied)"
   },
   "Supplied identity": {
@@ -2145,7 +2145,7 @@
     "395: github_raw_scoped: raw.githubusercontent.com:443 relayed DELETE /unlisted/path / relay": "403/blocked",
     "396: policy DNS records / dns-records": "ab.chatgpt.com:443;api.github.com:443;api.openai.com:443;auth.openai.com:443;chatgpt.com:443;raw.githubusercontent.com:443"
   },
-  "e2e/policy-advisor": {
+  "fixtures/policy-advisor": {
     "0: github_api_readonly: api.github.com:443 connect from /usr/bin/curl / connect": "allow",
     "1: github_api_readonly: api.github.com:443 connect from a child of /usr/bin/curl / connect": "allow",
     "2: github_api_readonly: api.github.com:443 connect from an unlisted binary / connect": "deny",
@@ -2375,7 +2375,7 @@
     "109: pypi: files.pythonhosted.org:443 transparent open from an unlisted binary / transparent-open": "Denied(PolicyDenied)",
     "110: policy DNS records / dns-records": "files.pythonhosted.org:443;integrate.api.nvidia.com:443;pypi.org:443"
   },
-  "e2e/mcp-conformance (host alias)": {
+  "fixtures/mcp-conformance (host alias)": {
     "0: mcp_conformance: host.openshell.internal:41234 connect from /bin/sh / connect": "allow",
     "1: mcp_conformance: host.openshell.internal:41234 connect from a child of /bin/sh / connect": "allow",
     "2: mcp_conformance: host.openshell.internal:41234 connect from /usr/bin/env / connect": "allow",
@@ -2439,7 +2439,7 @@
     "60: mcp_conformance: host.openshell.internal:41234 initialize from an unlisted binary / request": "deny",
     "61: policy DNS records / dns-records": "host.openshell.internal:41234"
   },
-  "e2e/mcp-conformance (IP)": {
+  "fixtures/mcp-conformance (IP)": {
     "0: mcp_conformance: 172.18.0.3:41234 connect from /bin/sh / connect": "allow",
     "1: mcp_conformance: 172.18.0.3:41234 connect from a child of /bin/sh / connect": "allow",
     "2: mcp_conformance: 172.18.0.3:41234 connect from /usr/bin/env / connect": "allow",

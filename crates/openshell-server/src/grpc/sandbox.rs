@@ -11,6 +11,8 @@
 
 use crate::ServerState;
 use crate::auth::authenticator::{AuthFailureReason, AuthMechanism, AuthRejection};
+use crate::auth::authz::AuthzPolicy;
+use crate::auth::identity::IdentityProvider;
 use crate::auth::workspace_authz::{
     AuthorizedWorkspaceScope, MinWorkspaceRole, authorize_list_workspace_selector,
     authorize_sandbox_workspace, authorize_workspace,
@@ -18,11 +20,13 @@ use crate::auth::workspace_authz::{
 use crate::compute::{MutationScope, SandboxDeletePreconditions};
 use crate::pagination::Pagination;
 use crate::persistence::{
-    ObjectLabels, ObjectListQuery, ObjectType, WriteCondition, generate_name,
+    ObjectLabels, ObjectListQuery, ObjectType, PersistenceResult, Store, WriteCondition,
+    generate_name,
 };
 use crate::tracing_bus::CursoredEvent;
 use crate::watch_cursor::WatchCursor;
 use futures::future;
+use openshell_core::forward::{DIRECT_SSH_HEADER, validate_ssh_sandbox_id};
 use openshell_core::net::set_tcp_nodelay_best_effort;
 use openshell_core::proto::datamodel::v1::ObjectMeta;
 use openshell_core::proto::{
@@ -579,31 +583,36 @@ async fn handle_create_sandbox_inner(
         .await?
         .ensure_active()?;
 
-    let (mut spec, created_from_workload_template) = if workload_template_name.is_empty() {
-        let spec = request
-            .spec
-            .ok_or_else(|| Status::invalid_argument("spec is required"))?;
-        (spec, None)
-    } else {
-        let governance_spec = request.spec.unwrap_or_default();
-        let template = state
-            .store
-            .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
-            .await
-            .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?
-            .ok_or_else(|| Status::not_found("sandbox template not found"))?;
-        let provenance = SandboxWorkloadTemplateProvenance {
-            name: template.object_name().to_string(),
-            resource_version: template.get_resource_version().to_string(),
+    let (mut spec, created_from_workload_template, workload_template_id) =
+        if workload_template_name.is_empty() {
+            let spec = request
+                .spec
+                .ok_or_else(|| Status::invalid_argument("spec is required"))?;
+            (spec, None, None)
+        } else {
+            let governance_spec = request.spec.unwrap_or_default();
+            let template = state
+                .store
+                .get_message_by_name::<SandboxWorkloadTemplate>(&workspace, &workload_template_name)
+                .await
+                .map_err(|e| Status::internal(format!("fetch sandbox template failed: {e}")))?
+                .ok_or_else(|| Status::not_found("sandbox template not found"))?;
+            let provenance = SandboxWorkloadTemplateProvenance {
+                name: template.object_name().to_string(),
+                resource_version: template.get_resource_version().to_string(),
+            };
+            let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
+            resolved.policy = governance_spec.policy;
+            resolved.providers = governance_spec.providers;
+            resolved.command = governance_spec.command;
+            resolved.tty = governance_spec.tty;
+            resolved.restart_policy = governance_spec.restart_policy;
+            (
+                resolved,
+                Some(provenance),
+                Some(template.object_id().to_string()),
+            )
         };
-        let mut resolved = sandbox_spec_from_stored_workload_template(&template)?;
-        resolved.policy = governance_spec.policy;
-        resolved.providers = governance_spec.providers;
-        resolved.command = governance_spec.command;
-        resolved.tty = governance_spec.tty;
-        resolved.restart_policy = governance_spec.restart_policy;
-        (resolved, Some(provenance))
-    };
 
     // Attachment identity belongs to the gateway. Accepting an epoch from a
     // create request or workload template could revive stale installation proof.
@@ -723,6 +732,18 @@ async fn handle_create_sandbox_inner(
         status: None,
         created_from_workload_template,
     };
+    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
+    if let Some(template_id) = workload_template_id {
+        sandbox
+            .metadata
+            .as_mut()
+            .expect("metadata")
+            .annotations
+            .insert(
+                crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION.into(),
+                template_id,
+            );
+    }
     sandbox.set_phase(SandboxPhase::Provisioning as i32);
     sandbox
         .status
@@ -757,8 +778,6 @@ async fn handle_create_sandbox_inner(
     .map_err(Status::internal)?;
     crate::compute::apply_configuration_readiness(&mut sandbox);
 
-    // Ensure metadata is valid (defense in depth - should always be true for server-constructed metadata)
-    super::validation::validate_object_metadata(sandbox.metadata.as_ref(), "sandbox")?;
     super::policy::validate_candidate_provider_attachments(
         state,
         sandbox.object_workspace(),
@@ -965,7 +984,7 @@ fn validate_template_create_governance_spec(spec: &SandboxSpec) -> Result<(), St
     Ok(())
 }
 
-fn sandbox_spec_from_stored_workload_template(
+pub fn sandbox_spec_from_stored_workload_template(
     template: &SandboxWorkloadTemplate,
 ) -> Result<SandboxSpec, Status> {
     sandbox_spec_from_workload_template(template, tonic::Code::Internal)
@@ -1047,6 +1066,33 @@ fn owner_requested<T>(request: &Request<T>) -> bool {
         .contains_key(openshell_core::replica_routing::OWNER_REQUEST_HEADER)
 }
 
+/// Direct admission replaces the grant lifecycle only for verified user
+/// credentials and when no gateway extension observes or controls that lifecycle.
+fn direct_ssh_available(
+    state: &ServerState,
+    principal: &crate::auth::principal::Principal,
+) -> bool {
+    use crate::auth::principal::Principal;
+    const CREATE_SSH: &str = "/openshell.v1.OpenShell/CreateSshSession";
+    const REVOKE_SSH: &str = "/openshell.v1.OpenShell/RevokeSshSession";
+    let authorized = match principal {
+        Principal::Operator(_) => true,
+        Principal::User(user) => {
+            user.identity.provider != IdentityProvider::LocalDev
+                && state.config.oidc.as_ref().is_none_or(|oidc| {
+                    AuthzPolicy::from(oidc)
+                        .check(&user.identity, CREATE_SSH)
+                        .is_ok()
+                })
+        }
+        _ => false,
+    };
+    authorized
+        && state.gateway_interceptors.as_ref().is_none_or(|hooks| {
+            !hooks.should_intercept_path(CREATE_SSH) && !hooks.should_intercept_path(REVOKE_SSH)
+        })
+}
+
 pub(super) async fn handle_get_sandbox(
     state: &Arc<ServerState>,
     request: Request<GetSandboxRequest>,
@@ -1077,6 +1123,12 @@ pub(super) async fn handle_get_sandbox(
         response
             .metadata_mut()
             .insert(openshell_core::replica_routing::OWNER_REPLICA_HEADER, value);
+    }
+    if direct_ssh_available(state, &principal) {
+        response.metadata_mut().insert(
+            DIRECT_SSH_HEADER,
+            tonic::metadata::MetadataValue::from_static("1"),
+        );
     }
     Ok(response)
 }
@@ -1796,7 +1848,17 @@ pub(super) async fn handle_delete_sandbox(
     state: &Arc<ServerState>,
     request: Request<DeleteSandboxRequest>,
 ) -> Result<Response<DeleteSandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_delete_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     let outcome = match &result {
         Ok(_) => TelemetryOutcome::Success,
         _ => TelemetryOutcome::Failure,
@@ -1853,6 +1915,7 @@ async fn handle_delete_sandbox_inner(
     if !result.sandbox_id.is_empty() {
         state.telemetry.end_sandbox_session(&result.sandbox_id);
     }
+    super::mutation_audit::record_deleted_sandbox_labels(&result.labels);
     info!(sandbox_name = %name, "DeleteSandbox request completed successfully");
     Ok(Response::new(DeleteSandboxResponse {
         outcome: result.outcome.into(),
@@ -1864,7 +1927,17 @@ pub(super) async fn handle_stop_sandbox(
     state: &Arc<ServerState>,
     request: Request<StopSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_stop_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Stop,
@@ -1907,7 +1980,17 @@ pub(super) async fn handle_start_sandbox(
     state: &Arc<ServerState>,
     request: Request<StartSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_start_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Start,
@@ -1967,7 +2050,17 @@ pub(super) async fn handle_suspend_sandbox(
     state: &Arc<ServerState>,
     request: Request<SuspendSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_suspend_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Suspend,
@@ -2010,7 +2103,17 @@ pub(super) async fn handle_resume_sandbox(
     state: &Arc<ServerState>,
     request: Request<ResumeSandboxRequest>,
 ) -> Result<Response<SandboxResponse>, Status> {
+    let workspace = crate::auth::workspace_authz::selected_workspace_name(
+        request.get_ref().workspace_scope.as_ref(),
+    )
+    .ok()
+    .map(str::to_string);
     let result = handle_resume_sandbox_inner(state, request).await;
+    if result.is_ok()
+        && let Some(workspace) = workspace
+    {
+        crate::config_delivery::discovery_changed(state, Some(&workspace));
+    }
     openshell_core::telemetry::emit_lifecycle(
         LifecycleResource::Sandbox,
         LifecycleOperation::Resume,
@@ -2125,7 +2228,7 @@ async fn update_sandbox_cas<F>(
     sandbox_id: &str,
     expected_resource_version: u64,
     mut mutate: F,
-) -> crate::persistence::PersistenceResult<Sandbox>
+) -> PersistenceResult<Sandbox>
 where
     F: FnMut(&mut Sandbox),
 {
@@ -2849,12 +2952,12 @@ pub(super) async fn handle_exec_sandbox(
 /// Returns `Some(stream)` on success. On any failure the error is sent on `tx`
 /// and `None` is returned; the caller should then `return` immediately.
 async fn await_relay_stream<T: Send + 'static>(
-    relay_rx: oneshot::Receiver<Result<tokio::io::DuplexStream, Status>>,
+    relay_rx: oneshot::Receiver<Result<crate::supervisor_drain::RelayStream, Status>>,
     tx: &mpsc::Sender<Result<T, Status>>,
     sandbox_id: &str,
     channel_id: &str,
     context: &str,
-) -> Option<tokio::io::DuplexStream> {
+) -> Option<crate::supervisor_drain::RelayStream> {
     match tokio::time::timeout(std::time::Duration::from_secs(10), relay_rx).await {
         Ok(Ok(Ok(stream))) => Some(stream),
         Ok(Ok(Err(status))) => {
@@ -2930,7 +3033,12 @@ pub(super) async fn handle_forward_tcp(
     )
     .await
     .map_err(|e| Status::unavailable(format!("supervisor relay failed: {e}")))?;
-    super::mutation_audit::record_forward_relay(&sandbox, &channel_id, &target);
+    super::mutation_audit::record_forward_relay(
+        &sandbox,
+        &channel_id,
+        &target,
+        connection_guard.token.is_none(),
+    );
 
     let (tx, rx) = mpsc::channel::<Result<TcpForwardFrame, Status>>(256);
     let sandbox_id = sandbox.object_id().to_string();
@@ -3005,16 +3113,9 @@ impl Drop for ForwardConnectionGuard {
     }
 }
 
-/// Reserve a relay slot for one `ForwardTcp` stream.
-///
-/// `target.tcp` streams are authorized by the caller's gateway principal, which
-/// `handle_forward_tcp` has already checked against the sandbox's workspace, so
-/// they carry no session token and touch no store: the only per-connection
-/// state is the in-memory per-sandbox connection count, kept in a budget apart
-/// from SSH relays (see [`RelayBudget`]). `target.ssh` streams
-/// keep requiring the `CreateSshSession` token because the process that opens
-/// them is an ssh `ProxyCommand` that holds nothing else. A token supplied with
-/// a TCP target (older clients) is still validated and counted per token.
+/// Reserve a relay slot after authorizing the sandbox's workspace. Each SSH
+/// transport draws from the same SSH budget. Clients using a session token
+/// also draw from its per-token budget, including older TCP forward clients.
 async fn acquire_forward_connection_guard(
     state: &Arc<ServerState>,
     principal: &crate::auth::principal::Principal,
@@ -3024,36 +3125,47 @@ async fn acquire_forward_connection_guard(
     let sandbox_id = sandbox.object_id().to_string();
     let budget = RelayBudget::of(init);
     let token = init.authorization_token.trim();
-    if token.is_empty() {
-        if budget == RelayBudget::Ssh {
-            return Err(crate::auth::audit::reject_credential(
-                Some(principal),
-                AuthRejection::new(
-                    AuthMechanism::SshSessionToken,
-                    AuthFailureReason::MissingCredential,
-                    Status::unauthenticated("authorization_token is required for SSH targets"),
-                ),
+    if let Some(tcp_forward_init::Target::DirectSshSandboxId(expected)) = &init.target {
+        if !direct_ssh_available(state, principal) {
+            return Err(crate::auth::audit::deny(
+                principal,
+                crate::auth::audit::AuthzDenial::MethodNotPermitted,
+                "direct SSH admission is unavailable for this request",
             ));
         }
-        acquire_sandbox_connection_slot(state, budget, &sandbox_id)?;
-        return Ok(ForwardConnectionGuard {
-            state: state.clone(),
-            token: None,
-            budget,
-            sandbox_id,
-        });
+        if *expected != sandbox_id {
+            return Err(Status::failed_precondition(
+                "sandbox was replaced before opening the SSH relay",
+            ));
+        }
+    } else if budget == RelayBudget::Ssh && token.is_empty() {
+        return Err(crate::auth::audit::reject_credential(
+            Some(principal),
+            AuthRejection::new(
+                AuthMechanism::SshSessionToken,
+                AuthFailureReason::MissingCredential,
+                Status::unauthenticated("authorization_token is required for SSH targets"),
+            ),
+        ));
     }
-
-    let session = validate_ssh_forward_token(state, token, &sandbox_id)
-        .await
-        .map_err(|rejection| crate::auth::audit::reject_credential(Some(principal), rejection))?;
-    super::mutation_audit::record_ssh_session(session.object_name());
-    crate::auth::audit::emit_ssh_session_logon(&state.logons, principal, token);
-    acquire_ssh_connection_slots(state, budget, token, &sandbox_id)?;
+    let token = if token.is_empty() {
+        acquire_sandbox_connection_slot(state, budget, &sandbox_id)?;
+        None
+    } else {
+        let session = validate_ssh_forward_token(state, token, &sandbox_id)
+            .await
+            .map_err(|rejection| {
+                crate::auth::audit::reject_credential(Some(principal), rejection)
+            })?;
+        super::mutation_audit::record_ssh_session(session.object_name());
+        crate::auth::audit::emit_ssh_session_logon(&state.logons, principal, token);
+        acquire_ssh_connection_slots(state, budget, token, &sandbox_id)?;
+        Some(token.to_string())
+    };
 
     Ok(ForwardConnectionGuard {
         state: state.clone(),
-        token: Some(token.to_string()),
+        token,
         budget,
         sandbox_id,
     })
@@ -3173,6 +3285,14 @@ fn validate_tcp_forward_init(init: &TcpForwardInit) -> Result<relay_open::Target
     if let Some(target) = init.target.as_ref() {
         return match target {
             tcp_forward_init::Target::Ssh(_) => {
+                Ok(relay_open::Target::Ssh(SshRelayTarget::default()))
+            }
+            tcp_forward_init::Target::DirectSshSandboxId(id) => {
+                if validate_ssh_sandbox_id(id).is_err() || !init.authorization_token.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "direct SSH requires a valid sandbox ID and an empty authorization_token",
+                    ));
+                }
                 Ok(relay_open::Target::Ssh(SshRelayTarget::default()))
             }
             tcp_forward_init::Target::Tcp(target) => Ok(relay_open::Target::Tcp(
@@ -3482,6 +3602,57 @@ async fn sandbox_relay_reachable(
     }
 }
 
+/// Maximum number of random-name attempts when persisting a new SSH session.
+const SSH_SESSION_NAME_ATTEMPTS: usize = 3;
+const _: () = assert!(SSH_SESSION_NAME_ATTEMPTS >= 1);
+
+/// Persist a new SSH session record, retrying with a fresh random name when
+/// the insert collides with an existing object name in the workspace.
+///
+/// Session names are 6 random lowercase letters and records linger for up to
+/// the configured TTL (about two hours with the defaults), so a busy
+/// workspace can make a freshly drawn name collide on `objects_name_uq`. A
+/// redraw is effectively certain to succeed, so the insert is retried with a
+/// regenerated name instead of failing the connection. Any other error,
+/// including a primary-key collision on the token, is returned to the caller.
+async fn persist_ssh_session(
+    store: &Store,
+    session: &mut SshSession,
+    labels_json: Option<&str>,
+) -> PersistenceResult<()> {
+    // Every caller validates metadata before persisting; the redraw below
+    // relies on it being present.
+    debug_assert!(session.metadata.is_some());
+    for attempt in 1..=SSH_SESSION_NAME_ATTEMPTS {
+        let result = store
+            .create_relaxed(
+                SshSession::object_type(),
+                &session.token,
+                session.object_name(),
+                session.object_workspace(),
+                &session.encode_to_vec(),
+                labels_json,
+            )
+            .await;
+        match result {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if attempt < SSH_SESSION_NAME_ATTEMPTS
+                    && error.is_unique_violation_on("objects_name_uq") =>
+            {
+                // A session without metadata cannot be redrawn; surface the
+                // collision instead of retrying an identical insert.
+                let Some(metadata) = session.metadata.as_mut() else {
+                    return Err(error);
+                };
+                metadata.name = generate_name();
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the final attempt returns its error instead of retrying")
+}
+
 pub(super) async fn handle_create_ssh_session(
     state: &Arc<ServerState>,
     request: Request<CreateSshSessionRequest>,
@@ -3509,7 +3680,7 @@ pub(super) async fn handle_create_ssh_session(
     } else {
         0
     };
-    let session = SshSession {
+    let mut session = SshSession {
         metadata: Some(ObjectMeta {
             id: token.clone(),
             name: generate_name(),
@@ -3542,16 +3713,7 @@ pub(super) async fn handle_create_ssh_session(
                 .map_err(|e| Status::internal(format!("failed to serialize labels: {e}")))?,
         )
     };
-    state
-        .store
-        .create_relaxed(
-            SshSession::object_type(),
-            &token,
-            session.object_name(),
-            session.object_workspace(),
-            &session.encode_to_vec(),
-            session_labels_json.as_deref(),
-        )
+    persist_ssh_session(&state.store, &mut session, session_labels_json.as_deref())
         .await
         .map_err(|e| Status::internal(format!("persist ssh session failed: {e}")))?;
     super::mutation_audit::record_ssh_session(session.object_name());
@@ -3768,7 +3930,7 @@ async fn stream_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     stdin_payload: Vec<u8>,
     execution_timeout: Option<std::time::Duration>,
@@ -3846,7 +4008,7 @@ async fn stream_interactive_exec_over_relay(
     tx: mpsc::Sender<Result<ExecSandboxEvent, Status>>,
     sandbox_id: &str,
     channel_id: &str,
-    relay_stream: tokio::io::DuplexStream,
+    relay_stream: crate::supervisor_drain::RelayStream,
     command: &str,
     input_stream: tonic::Streaming<ExecSandboxInput>,
     request_tty: bool,
@@ -4168,7 +4330,7 @@ async fn run_interactive_exec_with_russh(
 /// The supervisor bridges the relay to its Unix-socket SSH daemon; filesystem
 /// permissions on that socket are the only access-control boundary.
 async fn start_single_use_ssh_proxy_over_relay(
-    mut relay_stream: tokio::io::DuplexStream,
+    mut relay_stream: crate::supervisor_drain::RelayStream,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let port = listener.local_addr()?.port();
@@ -4894,6 +5056,60 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn direct_ssh_requires_a_verified_user_with_ssh_scope() {
+        use crate::auth::principal::Principal;
+        let mut state = test_server_state().await;
+        Arc::get_mut(&mut state).unwrap().config.oidc = Some(serde_json::from_value(
+            serde_json::json!({ "issuer": "https://issuer.example", "audience": "test", "scopes_claim": "scope" })
+        ).unwrap());
+        let Principal::User(mut user) = forward_caller() else {
+            panic!("expected user")
+        };
+        user.identity.scopes = vec!["sandbox:read".into()];
+        assert!(!direct_ssh_available(
+            &state,
+            &Principal::User(user.clone())
+        ));
+        user.identity.scopes.push("sandbox:write".into());
+        for provider in [
+            IdentityProvider::Oidc,
+            IdentityProvider::Mtls,
+            IdentityProvider::LocalDev,
+        ] {
+            user.identity.provider = provider;
+            assert_eq!(
+                direct_ssh_available(&state, &Principal::User(user.clone())),
+                provider != IdentityProvider::LocalDev
+            );
+        }
+        assert!(!direct_ssh_available(&state, &Principal::Anonymous));
+        assert!(!direct_ssh_available(
+            &state,
+            &crate::auth::principal::test_support::sandbox("sandbox-fwd")
+        ));
+    }
+
+    #[test]
+    fn direct_ssh_rejects_missing_identity_and_any_session_token() {
+        for (id, token) in [
+            ("", ""),
+            (" ", ""),
+            (" sandbox-fwd", ""),
+            ("sandbox-fwd", " "),
+            ("sandbox-fwd", "legacy-token"),
+        ] {
+            let init = forward_init(
+                tcp_forward_init::Target::DirectSshSandboxId(id.into()),
+                token,
+            );
+            assert_eq!(
+                validate_tcp_forward_init(&init).unwrap_err().code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
     fn sandbox_connection_count(state: &ServerState, budget: RelayBudget, sandbox_id: &str) -> u32 {
         budget
             .counts(state)
@@ -5239,7 +5455,7 @@ mod tests {
             "sandbox service forward connection limit reached"
         );
 
-        let _ssh = acquire(ssh("canary-ssh-token-a"))
+        let ssh_guard = acquire(ssh("canary-ssh-token-a"))
             .await
             .expect("open forwards leave the SSH budget alone");
         let err = acquire(ssh("canary-ssh-token-b"))
@@ -5248,6 +5464,25 @@ mod tests {
             .expect("SSH budget spent");
         assert_eq!(err.code(), tonic::Code::ResourceExhausted);
         assert_eq!(err.message(), "sandbox SSH connection limit reached");
+        let direct = forward_init(
+            tcp_forward_init::Target::DirectSshSandboxId(sandbox.object_id().into()),
+            "",
+        );
+        assert_eq!(
+            acquire(direct.clone()).await.err().unwrap().code(),
+            tonic::Code::ResourceExhausted
+        );
+        drop(ssh_guard);
+        let direct_guard = acquire(direct).await.unwrap();
+        assert!(direct_guard.token.is_none());
+        assert_eq!(
+            acquire(ssh("canary-ssh-token-a"))
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            tonic::Code::ResourceExhausted
+        );
         assert_eq!(
             sandbox_connection_count(&state, RelayBudget::Ssh, sandbox.object_id()),
             1
@@ -5256,6 +5491,8 @@ mod tests {
             sandbox_connection_count(&state, RelayBudget::Service, sandbox.object_id()),
             2
         );
+        drop(direct_guard);
+        assert!(acquire(ssh("canary-ssh-token-a")).await.is_ok());
     }
 
     #[test]
@@ -8461,6 +8698,48 @@ mod tests {
         assert_eq!(process.run_as_group, "1234");
     }
 
+    #[tokio::test]
+    async fn template_annotation_does_not_consume_user_annotation_allowance() {
+        let state = test_server_state().await;
+        handle_create_sandbox_template(
+            &state,
+            authed_request(CreateSandboxTemplateRequest {
+                template: Some(test_workload_template("annotation-template")),
+                workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        for count in [128, 129] {
+            let result = handle_create_sandbox(
+                &state,
+                authed_request(CreateSandboxRequest {
+                    name: format!("annotations-{count}"),
+                    workspace_scope: Some(openshell_core::proto::workspace_selector("default")),
+                    workload_template: "annotation-template".into(),
+                    annotations: (0..count)
+                        .map(|index| (format!("user-{index}"), "value".into()))
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            if count == 128 {
+                let sandbox = result.unwrap().into_inner().sandbox.unwrap();
+                assert!(
+                    sandbox
+                        .metadata
+                        .unwrap()
+                        .annotations
+                        .contains_key(crate::compute::WORKLOAD_TEMPLATE_ID_ANNOTATION)
+                );
+            } else {
+                assert_eq!(result.unwrap_err().code(), tonic::Code::InvalidArgument);
+            }
+        }
+    }
+
     #[test]
     fn create_sandbox_accepts_more_than_128_labels() {
         let request = CreateSandboxRequest {
@@ -9817,6 +10096,94 @@ mod tests {
             .unwrap();
         assert!(session1.is_some());
         assert!(session2.is_some());
+    }
+
+    fn collision_test_session(id: &str, name: &str) -> SshSession {
+        SshSession {
+            metadata: Some(ObjectMeta {
+                id: id.to_string(),
+                name: name.to_string(),
+                created_time: None,
+                labels: HashMap::new(),
+                resource_version: 0,
+                annotations: HashMap::new(),
+                workspace: "default".to_string(),
+                deletion_time: None,
+            }),
+            sandbox_id: "sandbox-work".to_string(),
+            token: id.to_string(),
+            revoked: false,
+            expiration_time: openshell_core::time::optional_timestamp_from_legacy_millis(0)
+                .unwrap(),
+        }
+    }
+
+    async fn assert_ssh_session_name_collision_is_retried(store: &Store) {
+        // Occupy the name the new session draws first.
+        store
+            .put_message(&collision_test_session("existing-token", "collided"))
+            .await
+            .unwrap();
+
+        let mut session = collision_test_session("fresh-token", "collided");
+        persist_ssh_session(store, &mut session, None)
+            .await
+            .expect("a name collision should be retried with a fresh name");
+
+        let stored = store
+            .get_message::<SshSession>("fresh-token")
+            .await
+            .unwrap()
+            .expect("session should be stored");
+        assert_ne!(stored.object_name(), "collided");
+        assert_eq!(stored.object_name(), session.object_name());
+        assert_eq!(stored.token, "fresh-token");
+    }
+
+    #[tokio::test]
+    async fn create_ssh_session_retries_on_name_collision() {
+        let state = test_server_state().await;
+        assert_ssh_session_name_collision_is_retried(&state.store).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+    async fn postgres_create_ssh_session_retries_on_name_collision() {
+        let schema =
+            crate::persistence::test_postgres::TestSchema::create("ssh_name_collision").await;
+        let store = schema.connect_store().await;
+        assert_ssh_session_name_collision_is_retried(&store).await;
+        drop(store);
+        schema.drop_schema().await;
+    }
+
+    #[tokio::test]
+    async fn persist_ssh_session_returns_token_collision_without_redraw() {
+        let state = test_server_state().await;
+        // A record already owns the token, so the insert trips the primary
+        // key, not the workspace name constraint.
+        state
+            .store
+            .put_message(&collision_test_session("dup-token", "occupied-name"))
+            .await
+            .unwrap();
+
+        let mut session = collision_test_session("dup-token", "unrelated-name");
+        let error = persist_ssh_session(&state.store, &mut session, None)
+            .await
+            .expect_err("a primary-key collision must surface to the caller");
+        assert!(
+            matches!(
+                error,
+                crate::persistence::PersistenceError::UniqueViolation { .. }
+            ),
+            "unexpected error: {error:?}"
+        );
+        assert_eq!(
+            session.object_name(),
+            "unrelated-name",
+            "the name must not be redrawn for a non-name violation"
+        );
     }
 
     #[tokio::test]

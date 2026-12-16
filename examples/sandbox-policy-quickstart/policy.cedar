@@ -41,6 +41,7 @@ when {
     || resource in Sandbox::FilesystemPath::"/app"
     || resource in Sandbox::FilesystemPath::"/etc"
     || resource in Sandbox::FilesystemPath::"/var/log"
+    || resource in Sandbox::FilesystemPath::"/sys/fs/cgroup"
 };
 
 // network_policies.github_api: curl connects to api.github.com:443. A YAML

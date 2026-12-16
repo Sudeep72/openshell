@@ -8,21 +8,23 @@ name = "openshell-supervisor-middleware-content-guard"
 description = "Example OpenShell supervisor middleware service"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.94"
+rust-version = "1.95"
 license = "Apache-2.0"
 publish = false
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
 openshell-core = { path = "../../crates/openshell-core", default-features = false }
+openshell-policy = { path = "../../crates/openshell-policy" }
 prost-types = "0.14"
-tokio = { version = "1.43", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1.43", features = ["macros", "rt-multi-thread", "time"] }
 tokio-stream = "0.1"
 tonic = { version = "0.14", features = ["transport"] }
-
-[dev-dependencies]
-openshell-policy = { path = "../../crates/openshell-policy" }
 
 [[bin]]
 name = "supervisor-middleware-content-guard"
 path = "src/main.rs"
+
+[[bin]]
+name = "content-guard-cedar-sandbox"
+path = "src/cedar_sandbox.rs"

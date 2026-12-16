@@ -10,8 +10,8 @@ use openshell_policy_runtime_interface::{
 };
 use openshell_supervisor_middleware::{ChainEntry, ChainRunner, MiddlewareRegistry};
 
-use crate::l7::L7RequestInfo;
 use crate::l7::websocket::WebSocketAssemblyBudget;
+use crate::l7::{L7Decision, L7RequestInfo};
 use crate::network_middleware::ActiveMiddleware;
 use crate::opa::{OpaEngine, RegoTunnelEvaluator};
 use crate::policy_types::{
@@ -49,8 +49,19 @@ impl PolicyBackend for OpaEngine {
     fn current_generation(&self) -> u64 {
         self.current_generation()
     }
+    fn publish_credential_change(&self) -> Result<u64> {
+        self.publish_credential_change()
+    }
     fn generation_guard(&self, expected: u64) -> Result<PolicyGenerationGuard> {
         self.generation_guard(expected)
+    }
+    fn connection_generation_guard(
+        self: std::sync::Arc<Self>,
+        input: NetworkInput,
+        expected: u64,
+        credentials: Option<&openshell_core::provider_credentials::ProviderCredentialState>,
+    ) -> Result<PolicyGenerationGuard> {
+        self.revalidating_generation_guard(input, expected, credentials)
     }
     fn with_current_generation(
         &self,
@@ -96,7 +107,7 @@ impl PolicyBackend for OpaEngine {
     fn middleware_runner(&self) -> Result<ChainRunner> {
         self.middleware_runner()
     }
-    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<()> {
+    fn replace_middleware_registry(&self, registry: MiddlewareRegistry) -> Result<u64> {
         self.replace_middleware_registry(registry)
     }
     fn passthrough_snapshot(&self) -> Result<Option<ActiveMiddleware>> {
@@ -142,7 +153,7 @@ impl RequestPolicy for RegoTunnelEvaluator {
         &self,
         ctx: &L7PolicyContext,
         request: &L7RequestInfo,
-    ) -> Result<(bool, String)> {
+    ) -> Result<L7Decision> {
         self.evaluate_request(ctx, request)
     }
     fn admitted_token_grant_owners(

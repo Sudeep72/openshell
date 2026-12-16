@@ -249,10 +249,14 @@ timeout = "500ms"
 [openshell.drivers.$COMPUTE_DRIVER]
 supervisor_image = "$SUPERVISOR_IMAGE"
 EOF
-  # Optional driver overrides, named as in e2e/with-docker-gateway.sh. On
-  # Docker Desktop, set OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE=bridge,
+  # Optional driver overrides. The Docker driver, built in ai-openshell/desktop
+  # and placed next to the gateway binary, needs
+  # OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH, a Linux openshell-sandbox binary.
+  # On Docker Desktop, set OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE=bridge,
   # and use local images to avoid slow registry refreshes at startup.
   {
+    [[ -z "${OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH:-}" ]] ||
+      printf 'sandbox_runtime_path = "%s"\n' "$OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH"
     [[ -z "${OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE:-}" ]] ||
       printf 'supervisor_network_mode = "%s"\n' "$OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE"
     [[ -z "${OPENSHELL_E2E_DOCKER_SANDBOX_IMAGE:-}" ]] ||
@@ -441,8 +445,7 @@ wait_for_gateway() {
 create_with_policy() {
   local step="$1" policy_or_config="$2"
   if [[ "$POLICY_FORMAT" == "cedar" ]]; then
-    run_setup_step "$step" uv run --quiet --project "$ROOT" python \
-      "$ROOT/e2e/support/cedar_sandbox.py" create \
+    run_setup_step "$step" "$EXAMPLE_TARGET_DIR/debug/content-guard-cedar-sandbox" \
       --endpoint "$GATEWAY_ENDPOINT" --name "$SANDBOX_NAME" \
       --policy "$EXAMPLE_DIR/policy.cedar" --config "$policy_or_config" \
       -- sleep infinity

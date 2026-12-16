@@ -393,10 +393,14 @@ phases = ["validate"]
 rpc = "openshell.v1.OpenShell/DeleteProviderProfile"
 phases = ["validate"]
 EOF
-  # Optional Docker driver overrides, named as in e2e/with-docker-gateway.sh.
+  # Optional Docker driver overrides. The Docker driver, built in
+  # ai-openshell/desktop and placed next to the gateway binary, needs
+  # OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH, a Linux openshell-sandbox binary.
   # On Docker Desktop, set OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE=bridge,
   # and use local images to avoid slow registry refreshes at startup.
   local overrides=""
+  [[ -z "${OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH:-}" ]] ||
+    overrides+="sandbox_runtime_path = \"$OPENSHELL_DOCKER_SANDBOX_RUNTIME_PATH\""$'\n'
   [[ -z "${OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE:-}" ]] ||
     overrides+="supervisor_network_mode = \"$OPENSHELL_E2E_DOCKER_SUPERVISOR_NETWORK_MODE\""$'\n'
   [[ -z "${OPENSHELL_E2E_DOCKER_SANDBOX_IMAGE:-}" ]] ||
