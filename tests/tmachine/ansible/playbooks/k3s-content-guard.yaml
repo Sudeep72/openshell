@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# A k3s installer fixture: the example content-guard middleware on the node,
+# behind a selectorless Service, for the middleware-http-hooks suite.
+# files/k3s-values-content-guard.yaml registers it at the Service's name,
+# which the gateway and supervisors resolve through cluster DNS.
+---
+- name: Run the content guard
+  ansible.builtin.import_playbook: content-guard.yaml
+
+- name: Put a Service in front of the content guard
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Discover the K3s node address
+      become: true
+      ansible.builtin.command:
+        argv:
+          - /usr/local/bin/k3s
+          - kubectl
+          - get
+          - nodes
+          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
+      register: content_guard_node_addresses
+      changed_when: false
+      until: content_guard_node_addresses.rc == 0 and content_guard_node_addresses.stdout | length > 0
+      retries: 30
+      delay: 2
+
+    # A dual-stack node lists an address per family; the first is the one
+    # openshell-k3s.yaml uses too.
+    - name: Select the K3s node address
+      ansible.builtin.set_fact:
+        content_guard_node: "{{ content_guard_node_addresses.stdout.split()[0] }}"
+
+    - name: Create the OpenShell namespace
+      ansible.builtin.include_tasks: k3s-namespace.yaml
+      vars:
+        k3s_namespace: openshell
+
+    - name: Apply the content guard Service
+      ansible.builtin.include_tasks: k3s-apply.yaml
+      vars:
+        k3s_apply_namespace: openshell
+        k3s_apply_manifest:
+          apiVersion: v1
+          kind: Service
+          metadata:
+            name: openshell-test-content-guard
+          spec:
+            ports:
+              - name: grpc
+                port: 50881
+                targetPort: 50881
+
+    - name: Point the Service at the node
+      ansible.builtin.include_tasks: k3s-apply.yaml
+      vars:
+        k3s_apply_namespace: openshell
+        k3s_apply_manifest:
+          apiVersion: discovery.k8s.io/v1
+          kind: EndpointSlice
+          metadata:
+            name: openshell-test-content-guard
+            labels:
+              kubernetes.io/service-name: openshell-test-content-guard
+          addressType: "{{ 'IPv6' if ':' in content_guard_node else 'IPv4' }}"
+          endpoints:
+            - addresses: ["{{ content_guard_node }}"]
+          ports:
+            - name: grpc
+              port: 50881
+              protocol: TCP

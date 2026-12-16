@@ -6,7 +6,7 @@
 # install:
 #
 # - openshell_k3s_values_<NN>: Helm values files, applied in order after the
-#   base values below.
+#   base values below and the environment's /etc/openshell-test/helm-values.d.
 # - openshell_k3s_tls: "true" serves the gateway over mTLS and registers the
 #   client with the chart's client certificate.
 # - openshell_k3s_agent_sandbox: the staged Agent Sandbox release to install
@@ -195,6 +195,14 @@
           - --timeout=300s
       changed_when: false
 
+    # An environment's feature layers put the gateway values they need here
+    # (layers.nix, applyFeature: `gateway` and `kubernetes.values`).
+    - name: Find the environment's Helm values
+      ansible.builtin.find:
+        paths: /etc/openshell-test/helm-values.d
+        patterns: "*.yaml"
+      register: k3s_environment_values
+
     - name: Install OpenShell Helm chart
       ansible.builtin.command:
         argv: >-
@@ -203,6 +211,8 @@
              '/var/lib/openshell/artifacts/helm-chart.tgz',
              '--namespace', 'openshell', '--create-namespace',
              '--values', '/var/lib/openshell/artifacts/values.yaml']
+            + (k3s_environment_values.files | map(attribute='path') | sort
+               | map('regex_replace', '^', '--values=') | list)
             + (k3s_values
                | map('regex_replace', '^', '--values=/var/lib/openshell/artifacts/')
                | map('regex_replace', '$', '.yaml') | list)

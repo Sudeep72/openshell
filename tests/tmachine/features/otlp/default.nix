@@ -1,12 +1,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # An OTLP collector for the gateway and the agent trace relay, for the
-# otlp-relay suite. Its endpoint names Podman's host alias, so it runs on
-# Podman only.
+# otlp-relay and trace-export suites. On Podman the gateway reaches it at
+# Podman's host alias; on k3s, at its Service.
 { tmachineLib, ... }:
+let
+  log = "/var/lib/openshell-test/otlp/traces.jsonl";
+  at = endpoint: {
+    gateway.openshell.gateway.otlp = { inherit endpoint; };
+    testEnv.OPENSHELL_TEST_OTLP_ENDPOINT = endpoint;
+  };
+in
 {
   name = "otlp";
-  runtimes = [ "podman" ];
+  runtimes = [
+    "podman"
+    "k3s"
+  ];
   container = {
     name = "openshell-otlp-collector";
     image = tmachineLib.image {
@@ -30,6 +40,12 @@
     # The health_check extension reports ready once the pipelines run.
     ready = "curl -fsS -o /dev/null --retry 60 --retry-delay 1 --retry-all-errors http://127.0.0.1:13133/";
   };
+  kubernetes = {
+    namespace = "openshell";
+    manifests = [ ./k3s.yaml ];
+    ready = [ "deployment/openshell-test-otlp" ];
+  };
+  # Where the collector writes, which tests read.
   dirs = [
     (
       {
@@ -41,20 +57,22 @@
       // tmachineLib.containerFile
     )
   ];
-  files = [
-    (
-      {
-        path = "var/lib/openshell-test/otlp/config.yaml";
-        content = builtins.readFile ./collector.yaml;
-        uid = 1000;
-        gid = 1000;
-      }
-      // tmachineLib.containerFile
-    )
-    (tmachineLib.gatewayOverrideFile "otlp" (builtins.readFile ./gateway.toml))
-    (tmachineLib.testEnvFile "otlp" {
-      OPENSHELL_TEST_OTLP_LOG = "/var/lib/openshell-test/otlp/traces.jsonl";
-      OPENSHELL_TEST_OTLP_ENDPOINT = "http://host.containers.internal:4317";
-    })
-  ];
+  gateway.openshell.gateway.otlp.agent.enabled = true;
+  testEnv.OPENSHELL_TEST_OTLP_LOG = log;
+  runtime = {
+    podman = at "http://host.containers.internal:4317" // {
+      files = [
+        (
+          {
+            path = "var/lib/openshell-test/otlp/config.yaml";
+            content = builtins.readFile ./collector.yaml;
+            uid = 1000;
+            gid = 1000;
+          }
+          // tmachineLib.containerFile
+        )
+      ];
+    };
+    k3s = at "http://openshell-test-otlp.openshell.svc.cluster.local:4317";
+  };
 }

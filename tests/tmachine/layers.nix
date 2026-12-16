@@ -225,8 +225,15 @@ in
   inherit (podman) basePodmanRootful basePodmanRootless;
   inherit (k3s) baseK3s k3sImages;
   baseDocker = import ./runtimes/docker.nix { inherit mkLayer runtimeFact testEnvFile; };
+  inherit (k3s) helmGatewayConfig;
   applyFeature = import ./apply-feature.nix {
-    inherit pkgs mkLayer unit;
+    inherit
+      pkgs
+      mkLayer
+      unit
+      testEnvFile
+      ;
     inherit (podman) podmanFixture;
+    k3sFixture = k3s.fixture;
   };
 }

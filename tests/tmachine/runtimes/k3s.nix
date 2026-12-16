@@ -8,6 +8,32 @@
 }:
 let
   lib = pkgs.lib;
+  # A pinned image on the inputs disk for k3s to import.
+  airgapImage = image: {
+    path = "k3s-airgap-images/${image.name}.zst";
+    src = image;
+    zstd = true;
+  };
+
+  # Gateway tables ({ openshell.gateway.otlp = { endpoint = ...; agent.enabled
+  # = true; }; }) as the chart's `gatewayConfig` takes them: one entry per
+  # TOML table, keyed by its dotted name ({ "openshell.gateway.otlp" = {
+  # endpoint = ...; }; "openshell.gateway.otlp.agent" = { enabled = true; }; }).
+  helmGatewayConfig =
+    let
+      go =
+        prefix: attrs:
+        let
+          tables = lib.filterAttrs (_: builtins.isAttrs) attrs;
+          keys = lib.filterAttrs (_: v: !builtins.isAttrs v) attrs;
+        in
+        lib.optionalAttrs (keys != { }) { ${prefix} = keys; }
+        // lib.concatMapAttrs (
+          key: value: go (if prefix == "" then key else "${prefix}.${key}") value
+        ) tables;
+    in
+    go "";
+
   # The k3s base's images, on its inputs disk; k3s imports them from
   # agent/images/ at startup.
   k3sImages = [
@@ -16,23 +42,15 @@ let
       src = guestInputs.k3sAirgapImages;
     }
   ]
-  ++
-    map
-      (image: {
-        path = "k3s-airgap-images/${image.name}.zst";
-        src = image;
-        zstd = true;
-      })
-      (
-        [
-          guestInputs.agentSandboxImage
-          guestInputs.postgresImage
-          guestInputs.openbaoImage
-          guestInputs.otlpCollectorImage
-        ]
-        ++ guestInputs.spireImages
-        ++ map (release: release.image) (builtins.attrValues guestInputs.agentSandboxReleases)
-      );
+  ++ map airgapImage (
+    [
+      guestInputs.agentSandboxImage
+      guestInputs.postgresImage
+      guestInputs.openbaoImage
+    ]
+    ++ guestInputs.spireImages
+    ++ map (release: release.image) (builtins.attrValues guestInputs.agentSandboxReleases)
+  );
 
   baseK3s = mkLayer {
     name = "base-k3s";
@@ -91,10 +109,6 @@ let
         {
           path = "var/lib/openshell/k3s/postgres.yaml";
           src = "postgres.yaml";
-        }
-        {
-          path = "var/lib/openshell/k3s/otlp-collector.yaml";
-          src = "${../../support/kube/fixtures/otlp-collector.yaml}";
         }
         {
           path = "var/lib/openshell/k3s/spire.tgz";
@@ -175,5 +189,19 @@ let
   };
 in
 {
-  inherit k3sImages baseK3s;
+  inherit
+    k3sImages
+    baseK3s
+    airgapImage
+    helmGatewayConfig
+    ;
+  # A feature's `kubernetes` block on a k3s base (apply-feature.nix).
+  fixture = import ./k3s-fixture.nix {
+    inherit
+      pkgs
+      unit
+      airgapImage
+      helmGatewayConfig
+      ;
+  };
 }

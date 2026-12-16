@@ -149,17 +149,18 @@ let
     "fedora-podman-rootless"
   ];
   containerBases = dockerBases ++ podmanBases;
+  k3sBases = [ "ubuntu-k3s" ];
   featureBases = {
-    additional-ca = containerBases;
+    additional-ca = containerBases ++ k3sBases;
     cdi = containerBases;
     config-push = dockerBases;
     corporate-proxy = containerBases;
     driver-config = containerBases;
-    ipv6 = [ "ubuntu-k3s" ];
-    keycloak = containerBases;
+    ipv6 = k3sBases;
+    keycloak = containerBases ++ k3sBases;
     middleware-http-hooks = dockerBases;
-    oidc = dockerBases;
-    otlp = podmanBases;
+    oidc = dockerBases ++ k3sBases;
+    otlp = podmanBases ++ k3sBases;
     spiffe = podmanBases;
   };
   featureEnvironments = pkgs.lib.concatLists (

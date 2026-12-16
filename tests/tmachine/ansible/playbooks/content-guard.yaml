@@ -19,6 +19,8 @@
         dest: /usr/local/bin/supervisor-middleware-content-guard
         mode: "0755"
 
+    # Every address, so supervisors in k3s pods reach it too; the test VM
+    # is private.
     - name: Install the content guard service
       become: true
       ansible.builtin.copy:
@@ -29,7 +31,7 @@
           Description=OpenShell test content-guard middleware
           [Service]
           DynamicUser=yes
-          ExecStart=/usr/local/bin/supervisor-middleware-content-guard --bind 127.0.0.1:{{ content_guard_port }}
+          ExecStart=/usr/local/bin/supervisor-middleware-content-guard --bind 0.0.0.0:{{ content_guard_port }}
           [Install]
           WantedBy=multi-user.target
 
@@ -47,6 +49,8 @@
         port: "{{ content_guard_port }}"
         timeout: 30
 
+    # The binaries installer's gateway reads this. On k3s, Helm values
+    # register the guard instead (k3s-content-guard.yaml).
     - name: Publish middleware registration for the gateway installer
       ansible.builtin.include_role:
         name: gateway_overrides
