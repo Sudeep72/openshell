@@ -1504,18 +1504,38 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_router_multiplexes_pinned_routes_and_cleans_up_socket() {
-        let dir = std::env::temp_dir().join(format!("openshell-routed-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let socket_path = dir.join("control.sock");
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Keep the fixture under /tmp with a short basename so it stays well
+        // below Darwin's 104-byte sockaddr_un.sun_path limit under long TMPDIRs.
+        let root = tempfile::Builder::new()
+            .prefix("os-rt-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .unwrap();
+
+        // A replaceable sibling directory must be rejected before socket creation.
+        let replaceable = root.path().join("rw");
+        std::fs::create_dir(&replaceable).unwrap();
+        std::fs::set_permissions(&replaceable, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let rejected_socket = replaceable.join("c.sock");
+        assert!(RuntimeRouter::bind_unix(&rejected_socket).is_err());
+        assert!(std::fs::symlink_metadata(&rejected_socket).is_err());
+
+        // A protected sibling directory binds, routes pinned TLS sessions, and cleans up.
+        let protected = root.path().join("ok");
+        std::fs::create_dir(&protected).unwrap();
+        std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket_path = protected.join("c.sock");
         let router = RuntimeRouter::bind_unix(&socket_path).unwrap();
         assert_eq!(router.unix_path(), Some(socket_path.as_path()));
         assert_eq!(router.local_addr(), None);
 
         // Symlinked parent directories and symlinked socket paths are rejected.
-        let link_parent = dir.join("link-parent");
-        std::os::unix::fs::symlink(&dir, &link_parent).unwrap();
-        assert!(RuntimeRouter::bind_unix(&link_parent.join("control.sock")).is_err());
-        let link_socket = dir.join("link.sock");
+        let link_parent = root.path().join("lp");
+        std::os::unix::fs::symlink(&protected, &link_parent).unwrap();
+        assert!(RuntimeRouter::bind_unix(&link_parent.join("c.sock")).is_err());
+        let link_socket = protected.join("l.sock");
         std::os::unix::fs::symlink(&socket_path, &link_socket).unwrap();
         assert!(RuntimeRouter::bind_unix(&link_socket).is_err());
 
@@ -1575,8 +1595,7 @@ mod tests {
         drop(reg_a);
         drop(reg_b);
         drop(router);
-        assert!(!socket_path.exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::symlink_metadata(&socket_path).is_err());
     }
 
     #[cfg(target_os = "linux")]

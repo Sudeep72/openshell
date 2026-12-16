@@ -7342,11 +7342,15 @@ mod linux {
 
         #[tokio::test]
         async fn runtime_dials_a_routed_unix_supervisor_with_its_route_preface() {
-            let directory = tempfile::tempdir().expect("temporary directory");
+            let directory = tempfile::Builder::new()
+                .prefix("os-ru-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .expect("temporary directory");
             let (server_tls, client_tls) = stage_test_tls(directory.path(), "routed-unix");
             let server_config =
                 Arc::new(load_tls_server_config(&server_tls).expect("load runtime TLS identity"));
-            let socket_path = directory.path().join("runtime.sock");
+            let socket_path = directory.path().join("r.sock");
             let router = RuntimeRouter::bind_unix(&socket_path).expect("bind routed unix");
             let route = new_route_handle();
             let _registration = router
