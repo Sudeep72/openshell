@@ -466,6 +466,16 @@ jobs:
           cargo nextest run --locked --config-file .config/nextest.toml --profile ci --manifest-path tests/support/Cargo.toml
           tasks/scripts/check-conformance-program.sh
 
+      - name: Check tmachine disk assembly and layers
+        if: contains(matrix.suite.checks, 'test')
+        env:
+          SYSTEM: ${{ matrix.platform.system }}
+        run: |
+          checks=(".#checks.${SYSTEM}.tmachine-assemble" ".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
+          nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
+          # Rebuilding identical layers must produce the same disk.
+          nix build --no-link --rebuild ".#checks.${SYSTEM}.tmachine-assemble.disk"
+
   rust-postgres-test:
     name: Rust PostgreSQL tests
     # Bare runner: the test script starts a disposable PostgreSQL container
