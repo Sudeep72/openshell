@@ -42,31 +42,29 @@ let
       builder = layers.mkLayer {
         name = "package-builder-${name}";
         inherit distro;
-        spec = {
-          dirs = [ { path = "var/tmp/tmachine-packages"; } ];
-          files = [
-            {
-              path = "usr/local/libexec/tmachine-package-layer.sh";
-              src = "${./scripts/package-layer.sh}";
-              mode = "0755";
-            }
-            {
-              path = "usr/local/libexec/tmachine-check-no-deletions.py";
-              src = "${./scripts/check-no-deletions.py}";
-            }
-          ]
-          ++ map (p: {
-            path = "var/tmp/tmachine-packages/${baseNameOf (toString p)}";
-            src = "${p}";
-          }) packages;
-          symlinks = [
-            # The second disk is the output, not an inputs disk.
-            {
-              path = "etc/systemd/system/tmachine-inputs.service";
-              target = "/dev/null";
-            }
-          ];
-        };
+        dirs = [ { path = "var/tmp/tmachine-packages"; } ];
+        files = [
+          {
+            path = "usr/local/libexec/tmachine-package-layer.sh";
+            src = "${./scripts/package-layer.sh}";
+            mode = "0755";
+          }
+          {
+            path = "usr/local/libexec/tmachine-check-no-deletions.py";
+            src = "${./scripts/check-no-deletions.py}";
+          }
+        ]
+        ++ map (p: {
+          path = "var/tmp/tmachine-packages/${baseNameOf (toString p)}";
+          src = "${p}";
+        }) packages;
+        symlinks = [
+          # The second disk is the output, not an inputs disk.
+          {
+            path = "etc/systemd/system/tmachine-inputs.service";
+            target = "/dev/null";
+          }
+        ];
         units = [
           (layers.unit {
             name = "tmachine-package-layer.service";

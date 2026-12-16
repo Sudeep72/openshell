@@ -11,14 +11,6 @@ import sys
 import tarfile
 from pathlib import Path
 
-# Directories that already exist below this layer (the distro base plus
-# bootCommon), generated in Nix from those archives. Upper layers don't re-emit
-# them unless `spec.dirs` asks to, because mkfs.ext4 -d would replace the
-# existing mode and owner (e.g. Fedora usr/bin is 0555).
-EXISTING_DIRS: frozenset[str] = frozenset()
-# Directories that exist in only some of the bases a shared layer may sit on.
-# Emitting one would clobber it on the other base, so that is an error.
-DISTRO_ONLY_DIRS: frozenset[str] = frozenset()
 
 def norm_path(raw: str) -> str:
     p = raw.lstrip("/")
@@ -36,19 +28,14 @@ def parse_mode(val, default: int) -> int:
     return int(str(val), 8)
 
 
-def ensure_parent_dirs(entries: dict, path: str) -> None:
+def ensure_parent_dirs(entries: dict, path: str, existing: set[str]) -> None:
     """Add missing parents as root-owned 0755 directories.
 
     Directories that need another mode or owner belong in `spec.dirs`, which
     is applied before any file so its entries are already present here.
     """
     parent = posixpath.dirname(path)
-    while parent and parent not in EXISTING_DIRS and parent not in entries:
-        if parent in DISTRO_ONLY_DIRS:
-            sys.exit(
-                f"{path}: parent {parent} exists in only some distro bases; "
-                "build this layer per distro (mkLayer distro = ...)"
-            )
+    while parent and parent not in existing and parent not in entries:
         ti = tarfile.TarInfo(name=parent)
         ti.type = tarfile.DIRTYPE
         ti.mode = 0o755
@@ -57,10 +44,15 @@ def ensure_parent_dirs(entries: dict, path: str) -> None:
         parent = posixpath.dirname(parent)
 
 
-def read_dir_list(path: str | None) -> frozenset[str]:
-    if path is None:
-        return frozenset()
-    return frozenset(line for line in Path(path).read_text().splitlines() if line)
+def metadata(item: dict, kind: bytes, mode: int) -> tarfile.TarInfo:
+    ti = tarfile.TarInfo(norm_path(item["path"]))
+    ti.type = kind
+    ti.mode = parse_mode(item.get("mode"), mode) if kind != tarfile.SYMTYPE else mode
+    ti.uid = int(item.get("uid", 0))
+    ti.gid = int(item.get("gid", 0))
+    if kind != tarfile.SYMTYPE:
+        ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in item.get("xattrs", {}).items()}
+    return ti
 
 
 def escape_tmpfiles_path(path: str) -> str:
@@ -83,84 +75,35 @@ def main() -> None:
     ap.add_argument("--name", required=True)
     ap.add_argument("--spec", required=True)
     ap.add_argument("--output", required=True)
-    ap.add_argument("--existing-dirs")
-    ap.add_argument("--distro-only-dirs")
+    ap.add_argument("--existing-dirs", nargs="+", type=Path, required=True)
     args = ap.parse_args()
 
-    global EXISTING_DIRS, DISTRO_ONLY_DIRS
-    EXISTING_DIRS = read_dir_list(args.existing_dirs)
-    DISTRO_ONLY_DIRS = read_dir_list(args.distro_only_dirs)
-
+    # Re-emitting a lower directory resets its mode and owner in mkfs.ext4 -d
+    # (Fedora usr/bin is 0555). Protect lower symlinks too.
+    existing = {line for path in args.existing_dirs for line in path.read_text().splitlines()}
     spec = json.loads(Path(args.spec).read_text())
     entries: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
 
-    # 1. Explicit directories, for any mode or owner other than root 0755.
-    # Parents are added after everything else, so these win over them.
+    # Explicit entries take precedence over automatically created parents.
     for d in spec.get("dirs", []):
-        name = norm_path(d["path"])
-        uid = int(d.get("uid", 0))
-        gid = int(d.get("gid", 0))
-        ti = tarfile.TarInfo(name=name)
-        ti.type = tarfile.DIRTYPE
-        ti.mode = parse_mode(d.get("mode"), 0o755)
-        ti.uid = uid
-        ti.gid = gid
-        ti.mtime = 0
-        if "xattrs" in d:
-            ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in d["xattrs"].items()}
-        entries[name] = (ti, b"")
+        ti = metadata(d, tarfile.DIRTYPE, 0o755)
+        entries[ti.name] = (ti, b"")
 
-    # 2. Explicit regular files
     for f in spec.get("files", []):
-        name = norm_path(f["path"])
-        uid = int(f.get("uid", 0))
-        gid = int(f.get("gid", 0))
-        if "src" in f:
-            data = Path(f["src"]).read_bytes()
-        else:
-            data = f.get("content", "").encode("utf-8")
-        ti = tarfile.TarInfo(name=name)
-        ti.type = tarfile.REGTYPE
-        ti.mode = parse_mode(f.get("mode"), 0o644)
-        ti.uid = uid
-        ti.gid = gid
-        ti.mtime = 0
+        ti = metadata(f, tarfile.REGTYPE, 0o644)
+        data = Path(f["src"]).read_bytes() if "src" in f else f.get("content", "").encode("utf-8")
         ti.size = len(data)
-        if "xattrs" in f:
-            ti.pax_headers = {f"SCHILY.xattr.{k}": v for k, v in f["xattrs"].items()}
-        entries[name] = (ti, data)
+        entries[ti.name] = (ti, data)
 
-    # 3. Explicit symlinks
-    for s in spec.get("symlinks", []):
-        name = norm_path(s["path"])
-        uid = int(s.get("uid", 0))
-        gid = int(s.get("gid", 0))
-        ti = tarfile.TarInfo(name=name)
-        ti.type = tarfile.SYMTYPE
-        ti.linkname = s["target"]
-        ti.mode = 0o777
-        ti.uid = uid
-        ti.gid = gid
-        ti.mtime = 0
-        entries[name] = (ti, b"")
-
-    # 4. Explicit FIFOs
-    for fifo in spec.get("fifos", []):
-        name = norm_path(fifo["path"])
-        uid = int(fifo.get("uid", 0))
-        gid = int(fifo.get("gid", 0))
-        ti = tarfile.TarInfo(name=name)
-        ti.type = tarfile.FIFOTYPE
-        ti.mode = parse_mode(fifo.get("mode"), 0o644)
-        ti.uid = uid
-        ti.gid = gid
-        ti.mtime = 0
-        entries[name] = (ti, b"")
+    for link in spec.get("symlinks", []):
+        ti = metadata(link, tarfile.SYMTYPE, 0o777)
+        ti.linkname = link["target"]
+        entries[ti.name] = (ti, b"")
 
     for name in list(entries):
-        ensure_parent_dirs(entries, name)
+        ensure_parent_dirs(entries, name, existing)
 
-    # 5. Emit systemd-tmpfiles.d(5) relabel rules so SELinux-enforcing guests
+    # Emit systemd-tmpfiles.d(5) relabel rules so SELinux-enforcing guests
     # (Fedora) restore real policy contexts on every path introduced by this
     # layer during early boot (no-op on non-SELinux guests).
     if entries:

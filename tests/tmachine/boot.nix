@@ -27,9 +27,7 @@ let
     fi
   '';
 
-  bootCommon = mkLayer {
-    name = "boot-common";
-    onBootCommon = false;
+  common = {
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
@@ -38,53 +36,51 @@ let
       mkdir -p extracted
       tar -xzf "${guestInputs.cargoNextestArchive}" -C extracted cargo-nextest
     '';
-    spec = {
-      # Empty directories upper layers and installers write into.
-      dirs = map (path: { inherit path; }) [
-        "etc/openshell-test"
-        "etc/openshell-test/env.d"
-        "etc/openshell-test/gateway-overrides.d"
-        "etc/systemd/system/systemd-sysusers.service.d"
-        "etc/systemd/system/tmachine-ready.target.d"
-        "etc/systemd/system/tmachine-ready.target.requires"
-        "mnt/tmachine-inputs"
-        "usr/local/libexec"
-        "usr/local/libexec/openshell-test"
-      ];
-      files = [
-        {
-          path = "etc/fstab";
-          content = "/dev/vda / ext4 defaults,discard 0 1\n";
-        }
-        {
-          path = "etc/cloud/cloud-init.disabled";
-          content = "";
-        }
-        {
-          path = "etc/hostname";
-          content = "tmachine\n";
-        }
-        {
-          path = "etc/systemd/system/systemd-sysusers.service.d/always.conf";
-          content = "[Unit]\nConditionNeedsUpdate=\n";
-        }
-        {
-          path = "usr/local/libexec/openshell-test/mount-inputs.sh";
-          content = inputsMountScript;
-          mode = "0755";
-        }
-        {
-          path = "usr/local/bin/cargo-nextest";
-          src = "extracted/cargo-nextest";
-          mode = "0755";
-        }
-        # Every guest is thrown away after its run, so destructive tests may
-        # change its gateway; see testkit::require_disposable_gateway.
-        (testEnvFile "disposable" {
-          OPENSHELL_TEST_DISPOSABLE_GATEWAY = "1";
-        })
-      ];
-    };
+    # Empty directories upper layers and installers write into.
+    dirs = map (path: { inherit path; }) [
+      "etc/openshell-test"
+      "etc/openshell-test/env.d"
+      "etc/openshell-test/gateway-overrides.d"
+      "etc/systemd/system/systemd-sysusers.service.d"
+      "etc/systemd/system/tmachine-ready.target.d"
+      "etc/systemd/system/tmachine-ready.target.requires"
+      "mnt/tmachine-inputs"
+      "usr/local/libexec"
+      "usr/local/libexec/openshell-test"
+    ];
+    files = [
+      {
+        path = "etc/fstab";
+        content = "/dev/vda / ext4 defaults,discard 0 1\n";
+      }
+      {
+        path = "etc/cloud/cloud-init.disabled";
+        content = "";
+      }
+      {
+        path = "etc/hostname";
+        content = "tmachine\n";
+      }
+      {
+        path = "etc/systemd/system/systemd-sysusers.service.d/always.conf";
+        content = "[Unit]\nConditionNeedsUpdate=\n";
+      }
+      {
+        path = "usr/local/libexec/openshell-test/mount-inputs.sh";
+        content = inputsMountScript;
+        mode = "0755";
+      }
+      {
+        path = "usr/local/bin/cargo-nextest";
+        src = "extracted/cargo-nextest";
+        mode = "0755";
+      }
+      # Every guest is thrown away after its run, so destructive tests may
+      # change its gateway; see testkit::require_disposable_gateway.
+      (testEnvFile "disposable" {
+        OPENSHELL_TEST_DISPOSABLE_GATEWAY = "1";
+      })
+    ];
     units = [
       (unit {
         name = "tmachine-inputs.service";
@@ -115,49 +111,43 @@ let
     ];
   };
 
-  bootUbuntu = mkLayer {
-    name = "boot-ubuntu";
-    distro = "ubuntu";
-    spec = {
-      files = [
-        {
-          path = "etc/netplan/50-cloud-init.yaml";
-          content = ''
-            network:
-              version: 2
-              ethernets:
-                all-en:
-                  match:
-                    name: "en*"
-                  dhcp4: true
-                  dhcp6: true
-          '';
-          mode = "0600";
-        }
-      ];
-      symlinks = [
-        {
-          path = "etc/systemd/system/apt-daily.timer";
-          target = "/dev/null";
-        }
-        {
-          path = "etc/systemd/system/apt-daily-upgrade.timer";
-          target = "/dev/null";
-        }
-        {
-          path = "etc/systemd/system/unattended-upgrades.service";
-          target = "/dev/null";
-        }
-      ];
-    };
+  ubuntu = {
+    files = [
+      {
+        path = "etc/netplan/50-cloud-init.yaml";
+        content = ''
+          network:
+            version: 2
+            ethernets:
+              all-en:
+                match:
+                  name: "en*"
+                dhcp4: true
+                dhcp6: true
+        '';
+        mode = "0600";
+      }
+    ];
+    symlinks = [
+      {
+        path = "etc/systemd/system/apt-daily.timer";
+        target = "/dev/null";
+      }
+      {
+        path = "etc/systemd/system/apt-daily-upgrade.timer";
+        target = "/dev/null";
+      }
+      {
+        path = "etc/systemd/system/unattended-upgrades.service";
+        target = "/dev/null";
+      }
+    ];
   };
 
   # Fedora must boot with SELinux enforcing and nothing denied: the machine
   # isn't ready otherwise, so a labelling regression fails every Fedora run.
-  bootFedora = mkLayer {
-    name = "boot-fedora";
-    distro = "fedora";
-    spec.files = [
+  fedora = {
+    files = [
       {
         path = "usr/local/libexec/openshell-test/selinux-check.sh";
         mode = "0755";
@@ -201,18 +191,18 @@ let
     ];
   };
 
-  # The boot layers of each distro: an environment's first layers.
-  bootLayers = {
-    ubuntu = [
-      bootCommon
-      bootUbuntu
-    ];
-    fedora = [
-      bootCommon
-      bootFedora
-    ];
-  };
+  bootLayer =
+    distro: extra:
+    mkLayer {
+      name = "boot-${distro}";
+      inherit distro;
+      inherit (common) nativeBuildInputs extraBuild dirs;
+      files = common.files ++ extra.files;
+      units = common.units ++ extra.units or [ ];
+      symlinks = extra.symlinks or [ ];
+    };
 in
 {
-  inherit bootCommon bootLayers;
+  ubuntu = bootLayer "ubuntu" ubuntu;
+  fedora = bootLayer "fedora" fedora;
 }

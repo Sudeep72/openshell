@@ -9,10 +9,9 @@
 {
   pkgs,
   mkLayer,
-  unit,
   testEnvFile,
-  podmanFixture,
-  k3sFixture,
+  # The runtimes' fixture renderers (runtimes/<runtime>.nix).
+  fixtures,
 }:
 let
   lib = pkgs.lib;
@@ -86,96 +85,44 @@ let
     };
 
   # What each runtime adds: { problems; files; dirs; units; images; }.
-  realizers = {
-    docker =
-      { name, feature, ... }:
-      let
-        container = feature.container or null;
-      in
-      {
-        files = gatewayToml name (feature.gateway or { }) "docker" (feature.driverSettings or null);
-        units = lib.optional (container != null) (unit {
-          # Docker has no Quadlet: load the image and start the container
-          # once.
-          name = "tmachine-${container.name}.service";
-          requiredBy = [ "tmachine-ready.target" ];
-          text = ''
-            [Unit]
-            Description=OpenShell test ${container.name} fixture
-            Requires=tmachine-inputs.service docker.service
-            After=tmachine-inputs.service docker.service
-            Before=tmachine-ready.target
-
-            [Service]
-            Type=oneshot
-            RemainAfterExit=yes
-            TimeoutStartSec=300
-            ExecStart=docker load -i /mnt/tmachine-inputs/${name}.tar
-            # The container persists from an earlier boot (the install step
-            # boots once before the test session).
-            ExecStart=-docker rm --force --volumes ${container.name}
-            ExecStart=docker run --detach --name ${container.name} ${
-              lib.concatStringsSep " " (
-                map (p: "--publish ${p}") (container.ports or [ ])
-                ++ lib.mapAttrsToList (k: v: "--env ${k}=${v}") (container.env or { })
-                ++ map (v: "--volume ${v}") (container.volumes or [ ])
-                ++ [ container.image.ref ]
-                ++ container.args or [ ]
-              )
-            }
-            ExecStart=${container.ready}
-          '';
-        });
-        images = lib.optional (container != null) {
-          path = "${name}.tar";
-          src = container.image;
-        };
-      };
-
-    podman =
-      {
-        name,
-        feature,
-        target,
-      }:
-      let
-        container = feature.container or null;
-        fixture = podmanFixture {
+  containerRealizer =
+    runtime:
+    {
+      name,
+      feature,
+      target,
+    }:
+    let
+      container = feature.container or null;
+      fixture = lib.optionalAttrs (container != null) (
+        fixtures.${runtime} {
+          inherit container;
           inherit (target) rootless;
-          name = container.name;
-          image = container.image.ref;
           archive = "${name}.tar";
-          inherit (container) ready;
-          container = lib.concatStrings (
-            map (p: "PublishPort=${p}\n") (container.ports or [ ])
-            ++ lib.mapAttrsToList (k: v: "Environment=${k}=${v}\n") (container.env or { })
-            ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
-            ++ lib.optional ((container.args or [ ]) != [ ]) "Exec=${lib.concatStringsSep " " container.args}\n"
-          );
-        };
-      in
-      if container == null then
-        { files = gatewayToml name (feature.gateway or { }) "podman" (feature.driverSettings or null); }
-      else
-        {
-          inherit (fixture) dirs units;
-          files =
-            fixture.files
-            ++ gatewayToml name (feature.gateway or { }) "podman" (feature.driverSettings or null);
-          images = [
-            {
-              path = "${name}.tar";
-              src = container.image;
-            }
-          ];
-        };
+        }
+      );
+    in
+    {
+      dirs = fixture.dirs or [ ];
+      units = fixture.units or [ ];
+      files =
+        fixture.files or [ ]
+        ++ gatewayToml name (feature.gateway or { }) runtime (feature.driverSettings or null);
+      images = lib.optional (container != null) {
+        path = "${name}.tar";
+        src = container.image;
+      };
+    };
+  realizers = {
+    docker = containerRealizer "docker";
+    podman = containerRealizer "podman";
 
     k3s =
       { name, feature, ... }:
       let
-        kubernetes = feature.kubernetes or { };
-        fixture = k3sFixture {
-          inherit name kubernetes;
+        fixture = fixtures.k3s {
+          inherit name;
+          kubernetes = feature.kubernetes or { };
           gateway = feature.gateway or { };
           containerImage = feature.container.image or null;
         };
@@ -279,8 +226,12 @@ in
       name =
         "feature-${name}"
         + lib.optionalString runtimeSpecific "-${toString target.runtime}${lib.optionalString target.rootless "-rootless"}";
-      spec = { inherit files dirs symlinks; };
-      inherit units;
+      inherit
+        files
+        dirs
+        symlinks
+        units
+        ;
       distro = target.distro;
       nativeBuildInputs = feature.nativeBuildInputs or [ ];
       extraBuild = feature.extraBuild or "";

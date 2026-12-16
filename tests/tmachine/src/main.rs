@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
-use tmachine::config::{Config, Environment, Installer};
+use tmachine::config::Config;
 use tmachine::{EnvironmentDisk, install, test};
 
 #[derive(Parser)]
@@ -55,7 +55,7 @@ async fn run(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
         Command::Setup { environment } => {
-            find_environment(&config, &environment)?;
+            config.environment(&environment)?;
             let disk = EnvironmentDisk::resolve(&environment, None)?;
             println!("{}", disk.path().display());
         }
@@ -64,10 +64,10 @@ async fn run(cli: Cli) -> Result<()> {
             environment,
             installer,
         } => {
-            let env_disk = EnvironmentDisk::resolve(&environment, environment_dir.as_deref())?;
-            let environment = find_environment(&config, &environment)?;
-            let installer = find_installer(&config, &installer)?;
-            install(&env_disk, &environment, &installer).await?;
+            let environment = config.environment(&environment)?;
+            let installer = config.installer(&installer)?;
+            let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir.as_deref())?;
+            install(&env_disk, environment, installer).await?;
         }
         Command::Test {
             environment_dir,
@@ -75,35 +75,13 @@ async fn run(cli: Cli) -> Result<()> {
             installer,
             testsuite,
         } => {
-            let env_disk = EnvironmentDisk::resolve(&environment, environment_dir.as_deref())?;
-            let environment = find_environment(&config, &environment)?;
-            let installer = find_installer(&config, &installer)?;
-            let testsuite = config
-                .testsuites
-                .iter()
-                .find(|candidate| candidate.name == testsuite)
-                .with_context(|| format!("testsuite {testsuite:?} is not defined"))?;
-            test(&env_disk, &environment, &installer, testsuite).await?;
+            let environment = config.environment(&environment)?;
+            let installer = config.installer(&installer)?;
+            let testsuite = config.testsuite(&testsuite)?;
+            let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir.as_deref())?;
+            test(&env_disk, environment, installer, testsuite).await?;
         }
     }
 
     Ok(())
-}
-
-fn find_installer(config: &Config, name: &str) -> Result<Installer> {
-    config
-        .installers
-        .iter()
-        .find(|installer| installer.name == name)
-        .with_context(|| format!("installer {name:?} is not defined"))
-        .cloned()
-}
-
-fn find_environment(config: &Config, name: &str) -> Result<Environment> {
-    config
-        .environments
-        .iter()
-        .find(|environment| environment.name == name)
-        .with_context(|| format!("environment {name:?} is not defined"))
-        .cloned()
 }

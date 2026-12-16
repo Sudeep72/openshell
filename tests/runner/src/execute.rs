@@ -194,30 +194,9 @@ async fn provision(
     environment_dir: Option<&Path>,
     installer: &str,
 ) -> Result<Session> {
-    let env_disk = EnvironmentDisk::resolve(environment, environment_dir)?;
-    let names = |names: &mut dyn Iterator<Item = &String>| {
-        names.map(String::as_str).collect::<Vec<_>>().join(", ")
-    };
-    let environment = config
-        .environments
-        .iter()
-        .find(|candidate| candidate.name == environment)
-        .with_context(|| {
-            format!(
-                "tmachine environment {environment:?} is not defined; choose one of: {}",
-                names(&mut config.environments.iter().map(|e| &e.name))
-            )
-        })?;
-    let installer = config
-        .installers
-        .iter()
-        .find(|candidate| candidate.name == installer)
-        .with_context(|| {
-            format!(
-                "tmachine installer {installer:?} is not defined; choose one of: {}",
-                names(&mut config.installers.iter().map(|i| &i.name))
-            )
-        })?;
+    let environment = config.environment(environment)?;
+    let installer = config.installer(installer)?;
+    let env_disk = EnvironmentDisk::resolve(&environment.name, environment_dir)?;
     Session::up(&env_disk, environment, installer).await
 }
 

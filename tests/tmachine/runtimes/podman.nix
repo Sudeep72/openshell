@@ -18,13 +18,17 @@ let
   podmanFixture =
     {
       rootless,
-      name,
-      image,
       archive,
       container,
-      ready,
     }:
     let
+      inherit (container) name ready;
+      options = lib.concatStrings (
+        map (p: "PublishPort=${p}\n") (container.ports or [ ])
+        ++ lib.mapAttrsToList (k: v: "Environment=${k}=${v}\n") (container.env or { })
+        ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
+        ++ lib.optional ((container.args or [ ]) != [ ]) "Exec=${lib.concatStringsSep " " container.args}\n"
+      );
       dir = if rootless then "home/tmachine/.config/containers/systemd" else "etc/containers/systemd";
       owner = lib.optionalAttrs rootless {
         uid = 1000;
@@ -49,7 +53,7 @@ let
               ${inputsDeps}
               [Image]
               Image=docker-archive:/mnt/tmachine-inputs/${archive}
-              ImageTag=${image}
+              ImageTag=${container.image.ref}
             '';
           }
           // owner
@@ -64,7 +68,7 @@ let
               [Container]
               ContainerName=${name}
               Image=${name}.image
-              ${container}
+              ${options}
               [Service]
               ExecStartPost=${ready}
               TimeoutStartSec=300
@@ -113,31 +117,29 @@ let
   basePodmanRootful = mkLayer {
     name = "base-podman-rootful";
     distro = "fedora";
-    spec = {
-      files = [
-        {
-          path = "etc/subuid";
-          content = "tmachine:524288:65536\ncontainers:1000000:65536\n";
-        }
-        {
-          path = "etc/subgid";
-          content = "tmachine:524288:65536\ncontainers:1000000:65536\n";
-        }
-        {
-          # An active podman.socket means /run/podman/podman.sock is bound.
-          path = "etc/systemd/system/tmachine-ready.target.d/podman.conf";
-          content = "[Unit]\nRequires=podman.socket\nAfter=podman.socket\n";
-        }
-        (runtimeFact {
-          name = "podman";
-          rootless = false;
-          socket = "/run/podman/podman.sock";
-        })
-        (testEnvFile "container-engine" {
-          OPENSHELL_TEST_CONTAINER_ENGINE = "sudo -n podman";
-        })
-      ];
-    };
+    files = [
+      {
+        path = "etc/subuid";
+        content = "tmachine:524288:65536\ncontainers:1000000:65536\n";
+      }
+      {
+        path = "etc/subgid";
+        content = "tmachine:524288:65536\ncontainers:1000000:65536\n";
+      }
+      {
+        # An active podman.socket means /run/podman/podman.sock is bound.
+        path = "etc/systemd/system/tmachine-ready.target.d/podman.conf";
+        content = "[Unit]\nRequires=podman.socket\nAfter=podman.socket\n";
+      }
+      (runtimeFact {
+        name = "podman";
+        rootless = false;
+        socket = "/run/podman/podman.sock";
+      })
+      (testEnvFile "container-engine" {
+        OPENSHELL_TEST_CONTAINER_ENGINE = "sudo -n podman";
+      })
+    ];
     units = [
       (unit {
         name = "podman.socket";
@@ -150,37 +152,35 @@ let
   basePodmanRootless = mkLayer {
     name = "base-podman-rootless";
     distro = "fedora";
-    spec = {
-      dirs = homeDirs "home/tmachine/.config/systemd/user/sockets.target.wants";
-      files = [
-        {
-          path = "var/lib/systemd/linger/tmachine";
-          content = "";
-        }
-        {
-          # The user manager reports started only once it reaches
-          # default.target, which pulls in sockets.target and podman.socket.
-          path = "etc/systemd/system/tmachine-ready.target.d/podman-rootless.conf";
-          content = "[Unit]\nRequires=user@1000.service\nAfter=user@1000.service\n";
-        }
-        (runtimeFact {
-          name = "podman";
-          rootless = true;
-          socket = "/run/user/1000/podman/podman.sock";
-        })
-        (testEnvFile "container-engine" {
-          OPENSHELL_TEST_CONTAINER_ENGINE = "podman";
-        })
-      ];
-      symlinks = [
-        {
-          path = "home/tmachine/.config/systemd/user/sockets.target.wants/podman.socket";
-          target = "/usr/lib/systemd/user/podman.socket";
-          uid = 1000;
-          gid = 1000;
-        }
-      ];
-    };
+    dirs = homeDirs "home/tmachine/.config/systemd/user/sockets.target.wants";
+    files = [
+      {
+        path = "var/lib/systemd/linger/tmachine";
+        content = "";
+      }
+      {
+        # The user manager reports started only once it reaches
+        # default.target, which pulls in sockets.target and podman.socket.
+        path = "etc/systemd/system/tmachine-ready.target.d/podman-rootless.conf";
+        content = "[Unit]\nRequires=user@1000.service\nAfter=user@1000.service\n";
+      }
+      (runtimeFact {
+        name = "podman";
+        rootless = true;
+        socket = "/run/user/1000/podman/podman.sock";
+      })
+      (testEnvFile "container-engine" {
+        OPENSHELL_TEST_CONTAINER_ENGINE = "podman";
+      })
+    ];
+    symlinks = [
+      {
+        path = "home/tmachine/.config/systemd/user/sockets.target.wants/podman.socket";
+        target = "/usr/lib/systemd/user/podman.socket";
+        uid = 1000;
+        gid = 1000;
+      }
+    ];
   };
 in
 {
