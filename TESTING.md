@@ -14,7 +14,7 @@ crates/*/src/          # Inline #[cfg(test)] modules
 crates/*/tests/        # Rust integration tests
 tests/testkit/         # Support library for SDK-driven E2E suites
 tests/suites/          # E2E suites, grouped by test family
-tests/tmachine/        # QEMU test machines, Ansible playbooks, and the Session API
+tests/tmachine/        # QEMU test machines (Nix file-level layers, Layer 2 Ansible installers, Session API)
 tests/runner/          # openshell-test-runner: runs a test family in a tmachine environment
 tests/workload/        # E2E Python image the sandboxes run python3, curl, and git from
 ```
@@ -317,13 +317,15 @@ built by `nix run .#build-artifacts` or downloaded by CI.
 
 #### Docker and Podman environments
 
-Core builds no Docker or Podman compute driver. The `binaries` installer
-installs the driver for the environment's engine from
-`artifacts/drivers/<target>/openshell-driver-docker` or
-`openshell-driver-podman` (for example `x86_64-unknown-linux-gnu`) and fails if
-it is missing, so to run a suite in a Docker or Podman environment, put a
-driver built in `ai-openshell/desktop` there first. Core's own CI rows use only
-the k3s environments.
+Core builds no gateway with a Docker or Podman compute driver. The `binaries`
+installer installs the gateway from
+`artifacts/binaries/<target>/openshell-gateway` (for example
+`x86_64-unknown-linux-gnu`), the CLI, and the sandbox binary the driver starts
+sandboxes with, from `artifacts/binaries/<musl target>/openshell-sandbox`, and
+fails if a file is missing. The gateway must have the environment's driver
+built in: to run a suite in a Docker or Podman environment, stage
+`ai-openshell/desktop`'s `openshelld` there as `openshell-gateway` first.
+Core's own CI rows use only the k3s environments.
 
 A flaky or broken test is marked `#[ignore = "<issue link>"]`, which takes it
 out of every environment until it's fixed.
@@ -368,15 +370,15 @@ it. The environment and the suite share a contract: a set of
 `OPENSHELL_TEST_<SERVICE>_*` environment variables that say how to reach the
 service.
 
-- **Environment.** Add a feature environment, described below, whose
-  setup playbook starts the service (with a restart policy, since setup is
-  cached as a disk) and writes the variables as `KEY=VALUE` lines to
-  `/etc/openshell-test/env.d/<service>.env`. Pass files the playbook needs
-  through the environment's setup `inputs`; they are part of the setup layer's
-  hash, which CI's disk cache keys on too. The runner rejects names without
-  the `OPENSHELL_TEST_` prefix, and the tests get the variables in the guest,
-  so values never appear in a runner command. Values are taken literally,
-  without quoting.
+- **Environment.** Add a feature environment, described below, whose Nix
+  layer installs a systemd service wired into `tmachine-ready.target.requires/`
+  and writes the variables as `KEY=VALUE` lines to
+  `/etc/openshell-test/env.d/<service>.env` (via `testEnvFile` in
+  `tests/tmachine/layers.nix`). Large static container tarballs go on a
+  read-only ext4 inputs disk mounted at `/mnt/tmachine-inputs`. The runner
+  rejects names without the `OPENSHELL_TEST_` prefix, and the tests get the
+  variables in the guest, so values never appear in a runner command. Values
+  are taken literally, without quoting.
 - **Fixture.** Put the service's fixture in a support crate under
   `tests/support/<service>`, named `<service>-support`, so any suite can
   depend on it, or reuse the existing one. The `tests/support` workspace picks
@@ -408,11 +410,13 @@ in core runs that unit, so the suite has no environment that can run it.
 
 A suite that needs setup beyond a container engine runs in a feature
 environment, named `<base>-<feature>`, such as `ubuntu-docker-rootful-keycloak`
-or `ubuntu-docker-rootful-cdi`. Each feature is a file,
-`tests/tmachine/features/<feature>.nix`, that lists the feature's setup
-playbooks, the inputs they read, and the bases it supports. To add one, add a
-file there (`git add` it, since the flake only sees tracked files) and use the
-generated environment name in the suite's rows in
+or `ubuntu-docker-rootful-cdi`. Each feature is a layer in
+`tests/tmachine/features/` (its files, container fixtures, images and
+optional install playbooks), and `featureBases` in `tests/tmachine/config.nix`
+lists the bases core builds it on; see
+[tests/tmachine/README.md](tests/tmachine/README.md). To add one, add the
+feature there (`git add` it, since the flake only sees tracked files), list its
+bases, and use the environment name in the suite's rows in
 `tests/suites/ci-matrix.yaml`. The CDI suite
 (`tests/suites/features/cdi`) runs in `ubuntu-docker-rootful-cdi`, which creates
 hardware-free CDI devices and the host files they reference. The environment
@@ -420,8 +424,8 @@ tells the suite where its scenarios are with `OPENSHELL_TEST_CDI_SCENARIOS`, the
 path of a document that names the device kind, each scenario and the checks it
 expects. Any environment that creates matching devices and sets the variable
 can run the suite. The expectations characterize the sandbox's behavior today,
-not a specification, and the `echo-socket` check needs `perl` in the workload
-image, which the default image has.
+not a specification, and the `echo-socket` check needs `perl` or `python3` in
+the workload image, which the default image has.
 
 The `<base>-driver-config` environments let callers pass driver config with
 volume and bind mounts, and turn off resource admission, which blocks bind
@@ -583,16 +587,15 @@ compute driver. Its rows run only when the caller passes
 driver. Every k3s installer publishes the cluster's kubeconfig and the release
 namespace for `tests/support/kube`.
 
-A k3s installer is a `k3sInstaller` in `tests/tmachine/config.nix`: fixture
+A k3s installer is a `k3sInstaller` in `tests/tmachine/installers.nix`: fixture
 playbooks (`ansible/playbooks/k3s-<fixture>.yaml`) that stage what the gateway
 depends on, such as PostgreSQL or OpenBao, then Helm values files applied in
 order, mTLS, and variables published to tests. Add a variant there rather than
-a new playbook. CI rebuilds installer layers on every run but caches the
-`ubuntu-k3s` setup layer, so `ansible/playbooks/k3s.yaml` stages the Agent
-Sandbox manifests, the fixture charts and the images they use. An installer
-picks a non-baseline Agent Sandbox release with `agentSandbox`. A fixture that
-deploys a new image adds its manifest or chart there, so installers need no
-network.
+a new playbook. `baseK3s` and `k3sImages` in `tests/tmachine/runtimes/k3s.nix`
+(with pinned sources in `tests/tmachine/guest-inputs.nix`) stage the Agent
+Sandbox manifests, the fixture charts, and the container tarballs they use, so
+installers need no network. An installer picks a non-baseline Agent Sandbox
+release with `agentSandbox`.
 
 ```shell
 nix run .#openshell-test-runner -- run \
