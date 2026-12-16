@@ -162,41 +162,31 @@ let
     otlp = podmanBases;
     spiffe = podmanBases;
   };
-  featureEnvironments = pkgs.lib.concatLists (
-    pkgs.lib.mapAttrsToList (
-      feature:
-      map (
-        baseName:
-        mkEnvironment {
-          name = "${baseName}-${feature}";
-          base = bases.${baseName};
-          features = [ features.${feature} ];
-        }
-      )
-    ) featureBases
-  );
-  # Each Podman user-namespace mode, with an additional destination CA, whose
-  # delivery the Podman driver suite in ai-openshell/desktop checks in each
-  # mode.
-  podmanUsernsEnvironments = pkgs.lib.concatMap (
-    baseName:
-    pkgs.lib.mapAttrsToList (
-      mode: modeFeature:
-      mkEnvironment {
-        name = "${baseName}-userns-${mode}";
-        base = bases.${baseName};
-        features = [
+  # Expand to the same base + ordered features shape consumers declare.
+  combination = baseName: suffix: selected: {
+    name = baseName + suffix;
+    base = bases.${baseName};
+    features = selected;
+  };
+  combinations =
+    map (base: combination base "" [ ]) (builtins.attrNames bases)
+    ++ pkgs.lib.concatLists (
+      pkgs.lib.mapAttrsToList (
+        feature: baseNames: map (base: combination base "-${feature}" [ features.${feature} ]) baseNames
+      ) featureBases
+    )
+    # Desktop checks destination CA delivery in every Podman userns mode.
+    ++ pkgs.lib.concatMap (
+      base:
+      pkgs.lib.mapAttrsToList (
+        mode: modeFeature:
+        combination base "-userns-${mode}" [
           modeFeature
           features.additional-ca
-        ];
-      }
-    ) features.podman-userns
-  ) podmanBases;
-
-  environments =
-    pkgs.lib.mapAttrsToList (name: base: mkEnvironment { inherit name base; }) bases
-    ++ featureEnvironments
-    ++ podmanUsernsEnvironments;
+        ]
+      ) features.podman-userns
+    ) podmanBases;
+  environments = map mkEnvironment combinations;
 
   testsuites = [
     {
