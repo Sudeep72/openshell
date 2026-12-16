@@ -11,7 +11,7 @@ use crate::ansible::ExtraVars;
 use crate::config::{Environment, Installer};
 
 use super::ansible_hash::hash_sources;
-use super::layer::{INSTALL_DISKS, cached_layer, hash_extra_vars, hash_files};
+use super::layer::{cached_install_disk, hash_extra_vars, hash_files};
 use super::setup::EnvironmentDisk;
 
 const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v5";
@@ -42,7 +42,7 @@ pub async fn install(
     }
 
     let hash = install_hash(env_disk, &playbooks, &extra_vars)?;
-    cached_layer(INSTALL_DISKS, env_disk, &hash, &playbooks, &extra_vars).await
+    cached_install_disk(env_disk, &hash, &playbooks, &extra_vars).await
 }
 
 fn install_hash(
