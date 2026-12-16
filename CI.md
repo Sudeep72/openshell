@@ -217,17 +217,15 @@ each package on the k3s installers that configure the chart the way it needs,
 such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
 
-Two opt-in labels enable the long-running E2E suites:
+One opt-in label enables the long-running E2E suites:
 
 - `test:e2e` runs the Kubernetes E2E suites with both managed and standalone
   compute drivers, plus the Kubernetes credential-driver suites (Kubernetes
-  Secrets and Vault), and the continuity suites, in `Branch E2E Checks`
-- `test:e2e:workloads` runs the workloads suite (`tests/suites/workloads`) in
-  `Branch E2E Checks`. Apply it together with `test:e2e`, which builds what the
-  suite runs on. Manual runs include it.
+  Secrets and Vault), the continuity suites, and the workloads suite
+  (`tests/suites/workloads`), in `Branch E2E Checks`
 
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
-The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. `test:e2e:workloads` is optional and does not publish a required CI gate status.
+The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. The workloads suite is not part of it.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`

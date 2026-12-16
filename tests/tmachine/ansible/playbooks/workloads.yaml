@@ -34,15 +34,14 @@
         path: "{{ item }}"
         state: directory
         mode: "0755"
-      loop: >-
-        {{ ['/var/lib/rancher/k3s/agent/images']
-           + (workloads | map(attribute='name')
-              | map('regex_replace', '^', '/var/lib/openshell-test/workloads/') | list) }}
+      loop:
+        - /var/lib/openshell-test/workloads
+        - /var/lib/rancher/k3s/agent/images
 
     - name: Copy workload Dockerfiles
       ansible.builtin.copy:
         src: "{{ item.dockerfile }}"
-        dest: "/var/lib/openshell-test/workloads/{{ item.name }}/Dockerfile"
+        dest: "/var/lib/openshell-test/workloads/{{ item.name }}.Dockerfile"
         mode: "0644"
       loop: "{{ workloads }}"
 
@@ -52,21 +51,17 @@
           - podman
           - build
           - --network=host
+          - --file
+          - "/var/lib/openshell-test/workloads/{{ item.name }}.Dockerfile"
           - --tag
           - "{{ item.image }}"
-          - "/var/lib/openshell-test/workloads/{{ item.name }}"
+          - /var/lib/openshell-test/workloads
       loop: "{{ workloads }}"
       register: workload_image_build
       until: workload_image_build.rc == 0
       retries: 3
       delay: 10
       changed_when: true
-
-    - name: Remove stale K3s workload image archives
-      ansible.builtin.file:
-        path: "/var/lib/rancher/k3s/agent/images/workload-{{ item.name }}.tar"
-        state: absent
-      loop: "{{ workloads }}"
 
     - name: Export workload images for K3s auto-import
       ansible.builtin.command:

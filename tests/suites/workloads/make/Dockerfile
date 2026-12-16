@@ -2,8 +2,7 @@
 
 # The image for the make workload: gcc, make, the `sandbox` user that the
 # testkit base policy runs as, and a small C project in /sandbox/project.
-ARG WORKLOAD_BASE=nvcr.io/nvidia/base/ubuntu:24.04@sha256:fef8f2708dbb85fbfcba6503d805397d89d9210f375362ff3b9f7888eb297ca5
-FROM ${WORKLOAD_BASE}
+FROM nvcr.io/nvidia/base/ubuntu:24.04@sha256:fef8f2708dbb85fbfcba6503d805397d89d9210f375362ff3b9f7888eb297ca5
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev make \

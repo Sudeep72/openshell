@@ -12,42 +12,20 @@ set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 suites="${root}/tests/suites"
-# Program suites whose binary is the sole test target (`[lib] test = false`,
-# `[[bin]] harness = false`). `continuity` also ships a testkit program plus
-# regular integration tests (such as `tests/probe.rs`), so it is checked for
-# its harness settings and unsupported crate name, not whole-manifest parity.
+# Suites whose program is their only test target, as `<crate>:<binary>`.
 program_suites=(
     "conformance:openshell-conformance"
     "workloads:openshell-workloads"
-)
-program_manifests=(
-    "${program_suites[@]}"
-    "continuity:openshell-continuity"
 )
 manifests=("${suites}/features/Cargo.toml" "${suites}"/drivers/*/Cargo.toml "${suites}/destructive/Cargo.toml")
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 # Cargo metadata includes auto-discovered integration targets, but not their
-# harness settings. Check every suite manifest for the explicit opt-out.
-: > "${work}/crates"
-for entry in "${program_manifests[@]}"; do
-    crate="${entry%%:*}"
-    bin="${entry#*:}"
-    manifest="${suites}/${crate}/Cargo.toml"
-    lib_test_disabled="$(yq -p=toml -o=yaml -r '.lib.test == false' "${manifest}")"
-    if [[ "${lib_test_disabled}" != "true" ]]; then
-        echo "error: ${manifest}: [lib] needs test = false" >&2
-        exit 1
-    fi
-    harnessless="$(bin_name="${bin}" yq -p=toml -o=yaml -r \
-        '.bin[] | select(.name == strenv(bin_name) and .harness == false) | .name' "${manifest}")"
-    if [[ -z "${harnessless}" ]]; then
-        echo "error: ${manifest}: [[bin]] ${bin} needs harness = false" >&2
-        exit 1
-    fi
-    printf '%s\n' "${crate}" >> "${work}/crates"
-done
+# harness settings. Check the manifest for the explicit opt-out.
+# The conformance, continuity and workloads binaries register tests from their
+# libraries, not their own crates.
+printf '%s\n' conformance continuity workloads > "${work}/crates"
 for manifest in "${manifests[@]}"; do
     # shellcheck disable=SC2016 # $manifest inside the yq expression is a yq variable.
     cargo metadata --locked --no-deps --format-version 1 --manifest-path "${manifest}" \

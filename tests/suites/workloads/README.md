@@ -19,7 +19,7 @@ them for K3s to auto-import into containerd, and names each in an
 
 ## Running it
 
-In a tmachine VM, as CI does with the `test:e2e:workloads` label:
+In a tmachine VM, as CI does with the `test:e2e` label:
 
 ```shell
 nix run .#openshell-test-runner -- run \
