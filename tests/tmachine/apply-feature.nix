@@ -3,8 +3,7 @@
 {
   pkgs,
   mkLayer,
-  unit,
-  podmanFixture,
+  fixtures,
 }:
 let
   lib = pkgs.lib;
@@ -31,10 +30,7 @@ let
     "volumes"
     "args"
   ];
-  containerRuntimes = [
-    "docker"
-    "podman"
-  ];
+  containerRuntimes = builtins.attrNames fixtures;
 
 in
 feature: target:
@@ -53,60 +49,14 @@ let
   needsEngine = container != null || driverSettings != null;
   runtimeSpecific = needsEngine || runtimes != null;
 
-  podman = podmanFixture {
-    inherit (target) rootless;
-    name = container.name;
-    image = container.image.ref;
-    archive = "${name}.tar";
-    inherit (container) ready;
-    container = lib.concatStrings (
-      map (p: "PublishPort=${p}\n") (container.ports or [ ])
-      ++ lib.mapAttrsToList (k: v: "Environment=${k}=${v}\n") (container.env or { })
-      ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
-      ++ lib.optional ((container.args or [ ]) != [ ]) "Exec=${lib.concatStringsSep " " container.args}\n"
-    );
-  };
-  # Docker has no Quadlet: load the image and start the container once.
-  docker = unit {
-    name = "tmachine-${container.name}.service";
-    requiredBy = [ "tmachine-ready.target" ];
-    text = ''
-      [Unit]
-      Description=OpenShell test ${container.name} fixture
-      Requires=tmachine-inputs.service docker.service
-      After=tmachine-inputs.service docker.service
-      Before=tmachine-ready.target
-
-      [Service]
-      Type=oneshot
-      RemainAfterExit=yes
-      TimeoutStartSec=300
-      ExecStart=docker load -i /mnt/tmachine-inputs/${name}.tar
-      # The container persists from an earlier boot (the install step
-      # boots once before the test session).
-      ExecStart=-docker rm --force --volumes ${container.name}
-      ExecStart=docker run --detach --name ${container.name} ${
-        lib.concatStringsSep " " (
-          map (p: "--publish ${p}") (container.ports or [ ])
-          ++ lib.mapAttrsToList (k: v: "--env ${k}=${v}") (container.env or { })
-          ++ map (v: "--volume ${v}") (container.volumes or [ ])
-          ++ [ container.image.ref ]
-          ++ container.args or [ ]
-        )
-      }
-      ExecStart=${container.ready}
-    '';
-  };
   containerSpec =
     if container == null then
       { }
-    else if target.runtime == "podman" then
-      {
-        inherit (podman) dirs files units;
-      }
     else
-      {
-        units = [ docker ];
+      fixtures.${target.runtime} {
+        inherit container;
+        inherit (target) rootless;
+        archive = "${name}.tar";
       };
 
   driverFile = lib.optional (driverSettings != null) {

@@ -18,13 +18,17 @@ let
   podmanFixture =
     {
       rootless,
-      name,
-      image,
       archive,
       container,
-      ready,
     }:
     let
+      inherit (container) name ready;
+      options = lib.concatStrings (
+        map (p: "PublishPort=${p}\n") (container.ports or [ ])
+        ++ lib.mapAttrsToList (k: v: "Environment=${k}=${v}\n") (container.env or { })
+        ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
+        ++ lib.optional ((container.args or [ ]) != [ ]) "Exec=${lib.concatStringsSep " " container.args}\n"
+      );
       dir = if rootless then "home/tmachine/.config/containers/systemd" else "etc/containers/systemd";
       owner = lib.optionalAttrs rootless {
         uid = 1000;
@@ -49,7 +53,7 @@ let
               ${inputsDeps}
               [Image]
               Image=docker-archive:/mnt/tmachine-inputs/${archive}
-              ImageTag=${image}
+              ImageTag=${container.image.ref}
             '';
           }
           // owner
@@ -64,7 +68,7 @@ let
               [Container]
               ContainerName=${name}
               Image=${name}.image
-              ${container}
+              ${options}
               [Service]
               ExecStartPost=${ready}
               TimeoutStartSec=300
