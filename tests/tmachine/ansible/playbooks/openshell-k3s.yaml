@@ -196,7 +196,7 @@
       changed_when: false
 
     # An environment's feature layers put the gateway values they need here
-    # (layers.nix, applyFeature: `gateway` and `kubernetes.values`).
+    # (runtimes/k3s-fixture.nix: `gateway` and `kubernetes.values`).
     - name: Find the environment's Helm values
       ansible.builtin.find:
         paths: /etc/openshell-test/helm-values.d
