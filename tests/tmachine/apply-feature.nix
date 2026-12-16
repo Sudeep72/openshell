@@ -140,8 +140,12 @@ else
       name =
         "feature-${name}"
         + lib.optionalString runtimeSpecific "-${target.runtime}${lib.optionalString target.rootless "-rootless"}";
-      spec = { inherit files dirs symlinks; };
-      inherit units;
+      inherit
+        files
+        dirs
+        symlinks
+        units
+        ;
       distro = target.distro;
       nativeBuildInputs = feature.nativeBuildInputs or [ ];
       extraBuild = feature.extraBuild or "";
