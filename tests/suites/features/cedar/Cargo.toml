@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "cedar"
+description = "Features suite: Cedar sandbox policies against a gateway built with the experimental feature"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+publish = false
+
+[[test]]
+name = "cedar"
+path = "tests/cedar/main.rs"
+harness = false
+
+[dependencies]
+host-server-support = { path = "../../../support/host-server" }
+openshell-testkit = { path = "../../../testkit/testkit" }
+prost-types = "0.14"
+sandbox-clients-support = { path = "../../../support/sandbox-clients" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["time"] }
