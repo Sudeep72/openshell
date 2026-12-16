@@ -17,10 +17,9 @@ use super::vm::{LAYER_POWER_OFF_TIMEOUT, QemuVm};
 
 /// Where install layers are kept. They hold the build under test, so CI leaves
 /// them out of its cache.
-pub(super) const INSTALL_DISKS: &str = "disks/install";
+const INSTALL_DISKS: &str = "disks/install";
 
-pub(super) async fn cached_layer(
-    disks: &str,
+pub(super) async fn cached_install_disk(
     env_disk: &EnvironmentDisk,
     hash: &str,
     playbooks: &[PathBuf],
@@ -28,7 +27,7 @@ pub(super) async fn cached_layer(
 ) -> Result<PathBuf> {
     let project_dirs =
         ProjectDirs::from("com", "nvidia", "tmachine").context("resolve tmachine cache dir")?;
-    let disks_dir = project_dirs.cache_dir().join(disks);
+    let disks_dir = project_dirs.cache_dir().join(INSTALL_DISKS);
     std::fs::create_dir_all(&disks_dir)
         .with_context(|| format!("create layer cache directory {}", disks_dir.display()))?;
 

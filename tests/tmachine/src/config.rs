@@ -57,7 +57,36 @@ pub struct Testsuite {
     pub interactive: bool,
 }
 
+fn lookup<'a, T>(
+    items: &'a [T],
+    kind: &str,
+    name: &str,
+    key: impl Fn(&T) -> &str,
+) -> Result<&'a T> {
+    items
+        .iter()
+        .find(|item| key(item) == name)
+        .with_context(|| {
+            let choices = items.iter().map(key).collect::<Vec<_>>().join(", ");
+            format!("tmachine {kind} {name:?} is not defined; choose one of: {choices}")
+        })
+}
+
 impl Config {
+    pub fn environment(&self, name: &str) -> Result<&Environment> {
+        lookup(&self.environments, "environment", name, |env| &env.name)
+    }
+
+    pub fn installer(&self, name: &str) -> Result<&Installer> {
+        lookup(&self.installers, "installer", name, |installer| {
+            &installer.name
+        })
+    }
+
+    pub fn testsuite(&self, name: &str) -> Result<&Testsuite> {
+        lookup(&self.testsuites, "testsuite", name, |suite| &suite.name)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let yaml = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read configuration from {}", path.display()))?;
