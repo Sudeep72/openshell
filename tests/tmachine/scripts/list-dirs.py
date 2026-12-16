@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Print the sorted paths an upper layer must not create as directories.
+"""Print the paths an upper layer must not create as directories.
 
 These are the directories a tar stream on stdin creates, the parents of every
 entry, and symlinks (Fedora's usr/sbin links to bin, so emitting it as a
@@ -31,7 +31,7 @@ def main() -> None:
             while parent:
                 dirs.add(parent)
                 parent = posixpath.dirname(parent)
-    sys.stdout.write("".join(f"{d}\n" for d in sorted(dirs)))
+    sys.stdout.write("".join(f"{d}\n" for d in dirs))
 
 
 if __name__ == "__main__":

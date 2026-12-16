@@ -56,16 +56,7 @@ let
     ubuntu = listDirs "ubuntu" "${images.ubuntu}/rootfs.tar.zst";
     fedora = listDirs "fedora" "${images.fedora}/rootfs.tar.zst";
   };
-  # Directories in both bases, and those in only one. A layer shared by both
-  # bases relies on the first and must not create any of the second.
-  sharedDirs = pkgs.runCommand "tmachine-dirs-shared.txt" { } ''
-    LC_ALL=C comm -12 ${distroDirs.ubuntu} ${distroDirs.fedora} > "$out"
-  '';
-  distroOnlyDirs = pkgs.runCommand "tmachine-dirs-distro-only.txt" { } ''
-    LC_ALL=C comm -3 ${distroDirs.ubuntu} ${distroDirs.fedora} | tr -d '\t' > "$out"
-  '';
-
-  # Owner-1000 directories from home/tmachine down to `path`, for spec.dirs.
+  # Owner-1000 directories from home/tmachine down to `path`, for dirs.
   homeDirs =
     path:
     let
@@ -77,28 +68,26 @@ let
       gid = 1000;
     }) (lib.length parts);
 
-  # Build a layer. `distro` names the only base it goes on; leave it null for
-  # layers shared by both. Every layer except bootCommon sits on bootCommon.
-  mkLayer =
+  # Boot sees only the distro archive. Later layers also see boot's directories.
+  buildLayer =
+    extraDirs:
     {
       name,
-      spec ? { },
+      distro,
+      files ? [ ],
+      dirs ? [ ],
+      symlinks ? [ ],
       units ? [ ],
       nativeBuildInputs ? [ ],
       extraBuild ? "",
-      distro ? null,
-      onBootCommon ? true,
     }:
     let
-      mergedSpec = spec // {
-        files = (spec.files or [ ]) ++ lib.concatMap (u: u.files or [ ]) units;
-        symlinks = (spec.symlinks or [ ]) ++ lib.concatMap (u: u.symlinks or [ ]) units;
+      spec = {
+        inherit dirs;
+        files = files ++ lib.concatMap (u: u.files or [ ]) units;
+        symlinks = symlinks ++ lib.concatMap (u: u.symlinks or [ ]) units;
       };
-      specFile = pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON mergedSpec);
-      lowerDirs = [
-        (if distro == null then sharedDirs else distroDirs.${distro})
-      ]
-      ++ lib.optional onBootCommon bootCommonDirs;
+      specFile = pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON spec);
     in
     pkgs.runCommand "tmachine-layer-${name}.tar.zst"
       {
@@ -110,12 +99,13 @@ let
       }
       ''
         ${extraBuild}
-        LC_ALL=C sort -u ${lib.escapeShellArgs (map toString lowerDirs)} > existing-dirs.txt
         python3 ${./scripts/build-layer.py} --name "${name}" --spec "${specFile}" --output "$out" \
-          --existing-dirs existing-dirs.txt ${
-            lib.optionalString (distro == null) "--distro-only-dirs ${distroOnlyDirs}"
+          --existing-dirs ${
+            lib.escapeShellArgs (map toString ([ distroDirs.${distro} ] ++ extraDirs distro))
           }
       '';
+
+  mkLayer = buildLayer (distro: [ (listDirs "boot-${distro}" boot.${distro}) ]);
 
   # A read-only ext4 inputs disk holding `images`, a list of
   # `{ path; src; zstd ? false; }`: `src` copied (or zstd-compressed) to `path`
@@ -186,12 +176,11 @@ let
     inherit
       pkgs
       guestInputs
-      mkLayer
       unit
       testEnvFile
       ;
+    mkLayer = buildLayer (_: [ ]);
   };
-  bootCommonDirs = listDirs "boot-common" boot.bootCommon;
   podman = import ./runtimes/podman.nix {
     inherit
       lib
@@ -221,7 +210,7 @@ in
     testEnvFile
     unit
     ;
-  inherit (boot) bootLayers;
+  bootLayers = lib.mapAttrs (_: layer: [ layer ]) boot;
   inherit (podman) basePodmanRootful basePodmanRootless;
   inherit (k3s) baseK3s k3sImages;
   baseDocker = import ./runtimes/docker.nix { inherit mkLayer runtimeFact testEnvFile; };
