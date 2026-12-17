@@ -10,15 +10,17 @@ let
 
   # Combine only the changes, never the distro. GNU tar in the guest reads
   # SCHILY xattrs. A tar stream is already aligned to QEMU's 512-byte sectors.
-  archive =
-    layers:
-    "bsdtar --format=pax --options xattrheader=SCHILY -cf layers.tar ${
+  archive = dirs: layers: ''
+    bsdtar --format=pax --options xattrheader=SCHILY -cf layers.tar ${
       lib.concatMapStringsSep " " (layer: "@${layer}") layers
-    }";
+    }
+    python3 ${./scripts/finish-layers.py} ${dirs}
+  '';
 
 in
 {
-  mkEnvironment =
+  inherit archive;
+  mkBootFiles =
     {
       name,
       image,
@@ -29,7 +31,10 @@ in
       {
         preferLocalBuild = true;
         allowSubstitutes = false;
-        nativeBuildInputs = [ pkgs.libarchive ];
+        nativeBuildInputs = [
+          pkgs.libarchive
+          pkgs.python3
+        ];
         LC_ALL = "C.UTF-8";
       }
       ''
@@ -38,7 +43,7 @@ in
         for file in rootfs.qcow2 vmlinuz initrd root-args; do
           ln -s "${image}/$file" "$file"
         done
-        ${archive layers}
+        ${archive "${image}/dirs" layers}
         ${lib.optionalString (inputs != null) "ln -s ${inputs} inputs.ext4"}
         cat ${image}/identity > identity
         sha256sum layers.tar ${lib.optionalString (inputs != null) "inputs.ext4"} >> identity

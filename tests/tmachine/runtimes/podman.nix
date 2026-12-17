@@ -116,7 +116,6 @@ let
 
   basePodmanRootful = mkLayer {
     name = "base-podman-rootful";
-    distro = "fedora";
     files = [
       {
         path = "etc/subuid";
@@ -151,7 +150,6 @@ let
 
   basePodmanRootless = mkLayer {
     name = "base-podman-rootless";
-    distro = "fedora";
     dirs = homeDirs "home/tmachine/.config/systemd/user/sockets.target.wants";
     files = [
       {

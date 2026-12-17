@@ -45,7 +45,6 @@ rec {
       lib = pkgs.lib;
       image = images.${base.machine};
       target = {
-        distro = base.machine;
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
@@ -76,7 +75,7 @@ rec {
     in
     {
       inherit name;
-      disk = assemble.mkEnvironment {
+      disk = assemble.mkBootFiles {
         name = "tmachine-env-${name}";
         inherit image inputs;
         layers = base.layers ++ lib.concatMap (a: a.layers) applied;

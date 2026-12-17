@@ -36,7 +36,6 @@ let
 
   baseK3s = mkLayer {
     name = "base-k3s";
-    distro = "ubuntu";
     nativeBuildInputs = [
       pkgs.gnutar
       pkgs.gzip
@@ -130,8 +129,11 @@ let
           [Unit]
           Description=Lightweight Kubernetes
           Documentation=https://k3s.io
-          Wants=network-online.target tmachine-inputs.service
+          Wants=network-online.target
+          Requires=tmachine-inputs.service
           After=network-online.target tmachine-inputs.service
+          AssertPathIsMountPoint=/var/lib/rancher/k3s/agent/images
+          AssertFileNotEmpty=/var/lib/rancher/k3s/agent/images/k3s-airgap-images.tar.zst
 
           [Service]
           Type=notify
@@ -159,7 +161,7 @@ let
           [Unit]
           Description=Wait for K3s node readiness
           After=k3s.service
-          Wants=k3s.service
+          Requires=k3s.service
           Before=tmachine-ready.target
 
           [Service]
