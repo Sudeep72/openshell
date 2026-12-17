@@ -3,10 +3,9 @@
 
 //! Builder for Application Lifecycle [6002] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActivityId, SeverityId, StatusId};
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::ActivityId;
 use crate::events::EventClass;
-use crate::events::base_event::BaseEventData;
 use crate::events::{ApplicationLifecycleEvent, OcsfEvent};
 use crate::objects::Product;
 
@@ -14,9 +13,7 @@ use crate::objects::Product;
 pub struct AppLifecycleBuilder<'a> {
     ctx: ContextRef<'a>,
     activity: ActivityId,
-    severity: SeverityId,
-    status: Option<StatusId>,
-    message: Option<String>,
+    common: CommonFields,
 }
 
 impl<'a> AppLifecycleBuilder<'a> {
@@ -25,24 +22,20 @@ impl<'a> AppLifecycleBuilder<'a> {
         Self {
             ctx: ctx.into(),
             activity: ActivityId::Unknown,
-            severity: SeverityId::Informational,
-            status: None,
-            message: None,
+            common: CommonFields::default(),
         }
     }
 
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.lifecycle_label().to_string();
-        let mut base = BaseEventData::new(
+        let base = self.ctx.base_event(
             EventClass::ApplicationLifecycle,
             self.activity.as_u8(),
             &activity_name,
-            self.severity,
             self.ctx.metadata(&["container", "host"]),
+            self.common,
         );
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         OcsfEvent::ApplicationLifecycle(ApplicationLifecycleEvent {
             base,
@@ -58,6 +51,7 @@ impl_builder_setters!(AppLifecycleBuilder);
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::{SeverityId, StatusId};
 
     #[test]
     fn test_app_lifecycle_builder() {

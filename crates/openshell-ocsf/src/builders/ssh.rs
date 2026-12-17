@@ -3,10 +3,9 @@
 
 //! Builder for SSH Activity [4007] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActionId, ActivityId, AuthTypeId, DispositionId, SeverityId, StatusId};
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{ActionId, ActivityId, AuthTypeId, DispositionId};
 use crate::events::EventClass;
-use crate::events::base_event::BaseEventData;
 use crate::events::{OcsfEvent, SshActivityEvent};
 use crate::objects::{Actor, Endpoint};
 
@@ -16,15 +15,13 @@ pub struct SshActivityBuilder<'a, EndpointState = MissingSshEndpoint> {
     activity: ActivityId,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
-    severity: SeverityId,
-    status: Option<StatusId>,
+    common: CommonFields,
     src_endpoint: Option<Endpoint>,
     dst_endpoint: Option<Endpoint>,
     actor: Option<Actor>,
     auth_type_id: Option<AuthTypeId>,
     auth_type_label: Option<String>,
     protocol_ver: Option<String>,
-    message: Option<String>,
     endpoint_state: std::marker::PhantomData<EndpointState>,
 }
 
@@ -52,15 +49,13 @@ impl<'a> SshActivityBuilder<'a, MissingSshEndpoint> {
             activity: ActivityId::Unknown,
             action: None,
             disposition: None,
-            severity: SeverityId::Informational,
-            status: None,
+            common: CommonFields::default(),
             src_endpoint: None,
             dst_endpoint: None,
             actor: None,
             auth_type_id: None,
             auth_type_label: None,
             protocol_ver: None,
-            message: None,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -91,15 +86,13 @@ impl<'a, EndpointState> SshActivityBuilder<'a, EndpointState> {
             activity: self.activity,
             action: self.action,
             disposition: self.disposition,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
             auth_type_id: self.auth_type_id,
             auth_type_label: self.auth_type_label,
             protocol_ver: self.protocol_ver,
-            message: self.message,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -134,16 +127,14 @@ impl SshActivityBuilder<'_, HasSshEndpoint> {
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.network_label().to_string();
-        let mut base = BaseEventData::new(
+        let base = self.ctx.base_event(
             EventClass::SshActivity,
             self.activity.as_u8(),
             &activity_name,
-            self.severity,
             self.ctx
                 .metadata(&["security_control", "container", "host"]),
+            self.common,
         );
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         OcsfEvent::SshActivity(SshActivityEvent {
             base,
@@ -163,6 +154,7 @@ impl SshActivityBuilder<'_, HasSshEndpoint> {
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::SeverityId;
 
     #[test]
     fn test_ssh_activity_builder() {

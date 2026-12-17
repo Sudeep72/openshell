@@ -3,10 +3,9 @@
 
 //! Builder for Network Activity [4001] events.
 
-use crate::builders::ContextRef;
-use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
+use crate::builders::{CommonFields, ContextRef};
+use crate::enums::{ActionId, ActivityId, DispositionId};
 use crate::events::EventClass;
-use crate::events::base_event::BaseEventData;
 use crate::events::{NetworkActivityEvent, OcsfEvent};
 use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
 
@@ -17,17 +16,13 @@ pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
     activity_name: Option<String>,
     action: Option<ActionId>,
     disposition: Option<DispositionId>,
-    severity: SeverityId,
-    status: Option<StatusId>,
+    common: CommonFields,
     src_endpoint: Option<Endpoint>,
     dst_endpoint: Option<Endpoint>,
     actor: Option<Actor>,
     firewall_rule: Option<FirewallRule>,
     connection_info: Option<ConnectionInfo>,
     observation_point_id: Option<u8>,
-    message: Option<String>,
-    status_detail: Option<String>,
-    unmapped: Option<serde_json::Map<String, serde_json::Value>>,
     log_source: Option<String>,
     endpoint_state: std::marker::PhantomData<EndpointState>,
 }
@@ -57,17 +52,13 @@ impl<'a> NetworkActivityBuilder<'a, MissingNetworkEndpoint> {
             activity_name: None,
             action: None,
             disposition: None,
-            severity: SeverityId::Informational,
-            status: None,
+            common: CommonFields::default(),
             src_endpoint: None,
             dst_endpoint: None,
             actor: None,
             firewall_rule: None,
             connection_info: None,
             observation_point_id: None,
-            message: None,
-            status_detail: None,
-            unmapped: None,
             log_source: None,
             endpoint_state: std::marker::PhantomData,
         }
@@ -116,17 +107,13 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             activity_name: self.activity_name,
             action: self.action,
             disposition: self.disposition,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             src_endpoint: Some(endpoint),
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
             observation_point_id: self.observation_point_id,
-            message: self.message,
-            status_detail: self.status_detail,
-            unmapped: self.unmapped,
             log_source: self.log_source,
             endpoint_state: std::marker::PhantomData,
         }
@@ -142,17 +129,13 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             activity_name: self.activity_name,
             action: self.action,
             disposition: self.disposition,
-            severity: self.severity,
-            status: self.status,
+            common: self.common,
             src_endpoint: self.src_endpoint,
             dst_endpoint: Some(endpoint),
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
             observation_point_id: self.observation_point_id,
-            message: self.message,
-            status_detail: self.status_detail,
-            unmapped: self.unmapped,
             log_source: self.log_source,
             endpoint_state: std::marker::PhantomData,
         }
@@ -174,22 +157,8 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
         self
     }
     #[must_use]
-    pub fn status_detail(mut self, detail: impl Into<String>) -> Self {
-        self.status_detail = Some(detail.into());
-        self
-    }
-    #[must_use]
     pub fn log_source(mut self, source: impl Into<String>) -> Self {
         self.log_source = Some(source.into());
-        self
-    }
-
-    /// Add an unmapped field.
-    #[must_use]
-    pub fn unmapped(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
-        self.unmapped
-            .get_or_insert_with(serde_json::Map::new)
-            .insert(key.to_string(), value.into());
         self
     }
 
@@ -249,22 +218,13 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             metadata.log_source = Some(source);
         }
 
-        let mut base = BaseEventData::new(
+        let base = self.ctx.base_event(
             EventClass::NetworkActivity,
             self.activity.as_u8(),
             &activity_name,
-            self.severity,
             metadata,
+            self.common,
         );
-
-        if let Some(detail) = self.status_detail {
-            base.set_status_detail(detail);
-        }
-        if let Some(unmapped) = self.unmapped {
-            base.unmapped = Some(serde_json::Value::Object(unmapped));
-        }
-        self.ctx
-            .apply_common_fields(&mut base, self.status, self.message);
 
         let mut actor = self.actor;
         self.ctx.attribute_actor(&mut actor);
@@ -288,6 +248,7 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
 mod tests {
     use super::*;
     use crate::builders::test_sandbox_context;
+    use crate::enums::{SeverityId, StatusId};
     use crate::objects::Process;
 
     #[test]
