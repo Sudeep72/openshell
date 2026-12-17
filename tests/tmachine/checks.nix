@@ -112,23 +112,47 @@ in
           consumerFile
         ];
       };
+      withHooks =
+        install: extra:
+        library.mkEnvironment {
+          name = "hook-test";
+          base = bases.ubuntu;
+          inherit install;
+          features = [
+            {
+              name = "hook";
+              install = extra;
+            }
+          ];
+        };
       hooksAgree =
         field: value:
-        (builtins.tryEval (
-          library.mkEnvironment {
-            name = "hook-test";
-            base = bases.ubuntu;
-            install.${field}.key = "first";
-            features = [
-              {
-                name = "hook";
-                install.${field}.key = value;
-              }
-            ];
-          }
-        )).success;
+        (builtins.tryEval (withHooks { ${field}.key = "first"; } { ${field}.key = value; })).success;
+      shared = withHooks { inputs.file = ./checks.nix; } { inputs.file = "${./checks.nix}"; };
+      words =
+        rootless:
+        builtins.head
+          (layers.applyFeature
+            {
+              name = "words";
+              podman.container = {
+                name = "words";
+                image.ref = "example";
+                args = [
+                  "first word"
+                  ""
+                  "last"
+                ];
+                ready = "true";
+              };
+            }
+            {
+              runtime = "podman";
+              inherit rootless;
+            }
+          ).layers;
       duplicateImage =
-        zstd:
+        path: zstd:
         library.mkEnvironment {
           name = "duplicate-image";
           base = bases.ubuntu // {
@@ -138,16 +162,35 @@ in
                 src = ./checks.nix;
               }
               {
-                path = "fixture";
+                inherit path zstd;
                 src = ./checks.nix;
-                inherit zstd;
               }
             ];
           };
         };
     in
-    assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
-    assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
+    assert (builtins.tryEval (duplicateImage "fixture" false).disk.drvPath).success;
+    assert !(builtins.tryEval (duplicateImage "fixture" true).disk.drvPath).success;
+    assert lib.all (path: !(builtins.tryEval (duplicateImage path false).disk.drvPath).success) [
+      "./fixture"
+      "/fixture"
+      "a/../fixture"
+      "a//fixture"
+      "fixture/"
+    ];
+    assert !(builtins.tryEval (withHooks { } { playbook = [ ]; })).success;
+    assert builtins.toJSON shared.install.inputs.file == builtins.toJSON "${./checks.nix}";
+    assert expect (
+      consumerFile
+      // {
+        files = [
+          {
+            path = "etc/test";
+            contents = "oops";
+          }
+        ];
+      }
+    ) "none" false;
     assert local.install.vars.mode == "local" && local.images == [ ];
     assert cluster.install == null && cluster.images == split.k3s.images;
     assert hooksAgree "inputs" "first";
@@ -201,9 +244,15 @@ in
         ${assemble.archive "dirs" [
           private
           child
+          (words false)
+          (words true)
         ]}
         mkdir -m 0711 etc
         tar -xpf layers.tar
+        for unit in etc/containers/systemd/words.container home/tmachine/.config/containers/systemd/words.container; do
+          grep -Fx 'Exec="first word" ''${TMACHINE_EMPTY_ARG} "last"' "$unit"
+          grep -Fx 'Environment=TMACHINE_EMPTY_ARG=' "$unit"
+        done
         test "$(stat -c %a etc)" = 711
         test "$(stat -c %a opt)" = 755
         test "$(cat opt/private/added)" = ok

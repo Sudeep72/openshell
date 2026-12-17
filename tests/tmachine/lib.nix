@@ -49,14 +49,32 @@ rec {
         rootless = base.rootless or false;
       };
       applied = map (feature: applyFeature feature target) (lib.flatten features);
+      checkFields =
+        kind: fields: item:
+        let
+          unknown = lib.subtractLists fields (builtins.attrNames item);
+        in
+        if unknown == [ ] then
+          item
+        else
+          throw "environment ${name}: unknown ${kind}.${builtins.head unknown}";
+      checkImage = checkFields "images" [
+        "path"
+        "src"
+        "zstd"
+      ];
+      invalidPart = part: part == "" || part == "." || part == "..";
       # One entry per path; the same path from two layers must be the same
       # file.
       imageList = lib.foldl' (
-        acc: entry:
+        acc: imageEntry:
         let
+          entry = checkImage imageEntry;
           seen = lib.findFirst (other: other.path == entry.path) null acc;
         in
-        if seen == null then
+        if lib.any invalidPart (lib.splitString "/" entry.path) then
+          throw "environment ${name}: expected a canonical relative inputs path, got ${entry.path}"
+        else if seen == null then
           acc ++ [ entry ]
         else if
           toString seen.src == toString entry.src && (seen.zstd or false) == (entry.zstd or false)
@@ -66,12 +84,21 @@ rec {
           throw "environment ${name}: two features put different files at ${entry.path} on the inputs disk"
       ) [ ] (base.images or [ ] ++ lib.concatMap (a: a.images or [ ]) applied);
       inputs = if imageList == [ ] then null else mkInputsDisk imageList;
-      hooks = lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied);
+      checkHook = checkFields "install" [
+        "playbooks"
+        "inputs"
+        "vars"
+      ];
+      hooks = map checkHook (
+        lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied)
+      );
       mergeHookValues =
         field:
         lib.zipAttrsWith (
           key: values:
-          if lib.all (v: v == builtins.head values) values then
+          if
+            lib.all (v: builtins.toJSON v == builtins.toJSON (builtins.head values)) (builtins.tail values)
+          then
             builtins.head values
           else
             throw "environment ${name}: conflicting install.${field}.${key}"

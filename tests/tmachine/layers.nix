@@ -60,10 +60,42 @@ let
       extraBuild ? "",
     }:
     let
+      check =
+        kind: fields: item:
+        let
+          unknown = lib.subtractLists fields (builtins.attrNames item);
+        in
+        if unknown != [ ] then
+          throw "layer ${name}: unknown ${kind}.${builtins.head unknown}"
+        else if kind == "files" && (item ? src) == (item ? content) then
+          throw "layer ${name}: ${item.path} needs exactly one of src or content"
+        else
+          item;
+      owner = [
+        "path"
+        "uid"
+        "gid"
+      ];
+      metadata = owner ++ [
+        "mode"
+        "xattrs"
+      ];
+      checkedUnits = map (check "units" [
+        "files"
+        "symlinks"
+      ]) units;
       spec = {
-        inherit dirs;
-        files = files ++ lib.concatMap (u: u.files or [ ]) units;
-        symlinks = symlinks ++ lib.concatMap (u: u.symlinks or [ ]) units;
+        dirs = map (check "dirs" metadata) dirs;
+        files = map (check "files" (
+          metadata
+          ++ [
+            "src"
+            "content"
+          ]
+        )) (files ++ lib.concatMap (u: u.files or [ ]) checkedUnits);
+        symlinks = map (check "symlinks" (owner ++ [ "target" ])) (
+          symlinks ++ lib.concatMap (u: u.symlinks or [ ]) checkedUnits
+        );
       };
       specFile = pkgs.writeText "tmachine-layer-${name}-spec.json" (builtins.toJSON spec);
     in

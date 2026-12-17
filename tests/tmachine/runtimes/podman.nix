@@ -24,13 +24,16 @@ let
     }:
     let
       inherit (container) name ready;
+      # Quadlet drops empty words. systemd expands ${VAR} to exactly one
+      # argument, even when the value is empty.
+      execWord = arg: if arg == "" then "\${TMACHINE_EMPTY_ARG}" else quoteWord arg;
       options = lib.concatStrings (
         map (p: "PublishPort=${p}\n") (container.ports or [ ])
         ++ lib.mapAttrsToList (k: v: "Environment=${quoteWord "${k}=${v}"}\n") (container.env or { })
         ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
         ++
           lib.optional ((container.args or [ ]) != [ ])
-            "Exec=${lib.concatMapStringsSep " " quoteWord container.args}\n"
+            "Exec=${lib.concatMapStringsSep " " execWord container.args}\n"
       );
       dir = if rootless then "home/tmachine/.config/containers/systemd" else "etc/containers/systemd";
       owner = lib.optionalAttrs rootless {
@@ -73,6 +76,7 @@ let
               Image=${name}.image
               ${options}
               [Service]
+              ${lib.optionalString (builtins.elem "" (container.args or [ ])) "Environment=TMACHINE_EMPTY_ARG="}
               ExecStartPost=${ready}
               TimeoutStartSec=300
 

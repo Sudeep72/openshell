@@ -212,8 +212,8 @@ Implementation fields go beside `name` for universal features or inside the sele
 
 | Field | What it adds |
 |---|---|
-| `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer, on any runtime (`mkLayer`'s fields; `extraBuild` generates files at build time) |
-| `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk |
+| `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer on any runtime. Each file needs exactly one of `src` or `content` (use `content = "";` for an empty file). `extraBuild` generates files at build time. |
+| `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk. Use relative destinations without empty, `.` or `..` components. |
 | `container` | `{ name; image; ready; ports; env; volumes; args; }`: a Podman Quadlet container (rootful or rootless) or a Docker unit running `docker run`. `image` comes from `tmachineLib.image` and goes on the inputs disk; `ready` is a host command that succeeds once it's usable, which `tmachine-ready.target` waits for |
 | `driverSettings` | Requires a feature name matching `^[a-z0-9][a-z0-9-]*$`. Gateway settings for the environment's compute driver, written under `[openshell.drivers.<docker\|podman>]` |
 | `install` | `{ playbooks; inputs; vars; }`, run at install time, for things built from the commit under test (`middleware-http-hooks`) |
