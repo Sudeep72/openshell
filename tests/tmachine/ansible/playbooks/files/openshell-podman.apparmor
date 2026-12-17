@@ -16,13 +16,19 @@ profile openshell-podman flags=(attach_disconnected,mediate_deleted) {
 
   # The sandbox supervisor traces and signals the processes it starts, and the
   # runtime signals the container's processes when it stops them. The default
-  # profile allows none of this, even within the container. Under crun the
-  # processes run with a stacked label, crun//&<profile>.
+  # profile allows none of this, even within the container. The processes
+  # carry a stacked label, <runtime>//&<profile>, that names the OCI runtime,
+  # crun or runc, so each is listed. Podman signals the container's init to
+  # stop it, and Ubuntu labels that process podman.
   ptrace (trace,read,tracedby,readby) peer=openshell-podman,
   ptrace (trace,read,tracedby,readby) peer=crun//&openshell-podman,
+  ptrace (trace,read,tracedby,readby) peer=runc//&openshell-podman,
   signal (send,receive) peer=openshell-podman,
   signal (send,receive) peer=crun//&openshell-podman,
+  signal (send,receive) peer=runc//&openshell-podman,
   signal (send,receive) peer=crun,
+  signal (send,receive) peer=runc,
+  signal (receive) peer=podman,
   signal (receive) peer=unconfined,
 
   deny @{PROC}/* w,

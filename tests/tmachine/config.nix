@@ -219,11 +219,16 @@ let
   };
   # Ubuntu 24.04 with the distribution's Podman (4.9.3), configured as the
   # Fedora Podman environments are, minus SELinux.
-  ubuntuPodman = podman: {
+  # `runtime` is the OCI runtime Podman runs containers with: the package's
+  # default crun, or runc, which hosts that also run Docker have.
+  ubuntuPodman = podman: runtime: {
     machine = "ubuntu";
     driver = "podman";
     use_galaxy = false;
-    inputs.ubuntu_podman_mode = podman;
+    inputs = {
+      ubuntu_podman_mode = podman;
+      ubuntu_podman_runtime = runtime;
+    };
     playbooks = [
       "ansible/playbooks/disable-unattended-upgrades.yaml"
       "ansible/playbooks/nextest.yaml"
@@ -263,8 +268,10 @@ let
     };
     fedora-podman-rootful = fedoraPodman "rootful";
     fedora-podman-rootless = fedoraPodman "rootless";
-    ubuntu-podman-rootful = ubuntuPodman "rootful";
-    ubuntu-podman-rootless = ubuntuPodman "rootless";
+    ubuntu-podman-rootful = ubuntuPodman "rootful" "crun";
+    ubuntu-podman-rootless = ubuntuPodman "rootless" "crun";
+    ubuntu-podman-rootful-runc = ubuntuPodman "rootful" "runc";
+    ubuntu-podman-rootless-runc = ubuntuPodman "rootless" "runc";
   };
   dockerBases = [ "ubuntu-docker-rootful" ];
   # The Podman bases the feature and userns environments build on. The Ubuntu

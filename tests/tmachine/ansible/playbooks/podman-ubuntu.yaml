@@ -12,12 +12,22 @@
     - name: Wait for SSH
       ansible.builtin.wait_for_connection:
 
+    # The package depends on `crun | runc`, so it installs crun unless runc is
+    # already there. Install runc first to run Podman on it, as a host with
+    # Docker or containerd does.
+    - name: Install runc
+      become: true
+      ansible.builtin.apt:
+        name: runc
+        state: present
+        update_cache: true
+      when: ubuntu_podman_runtime | default('crun') == 'runc'
+
     - name: Install Podman and its rootless dependencies
       become: true
       ansible.builtin.apt:
         name:
           - podman
-          - crun
           - netavark
           - aardvark-dns
           - passt
@@ -27,6 +37,34 @@
           - dbus-user-session
         state: present
         update_cache: true
+
+    - name: Create the Podman configuration drop-in directory
+      become: true
+      ansible.builtin.file:
+        path: /etc/containers/containers.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Select the OCI runtime Podman runs containers with
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/containers/containers.conf.d/50-openshell-runtime.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [engine]
+          runtime = "{{ ubuntu_podman_runtime | default('crun') }}"
+
+    - name: Verify the OCI runtime
+      become: true
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          runtime=$(podman info --format '{{ '{{' }}.Host.OCIRuntime.Name{{ '}}' }}')
+          test "$runtime" = "{{ ubuntu_podman_runtime | default('crun') }}"
+        executable: /bin/bash
+      changed_when: false
 
     # Rootless Podman maps container IDs into tmachine's subordinate ranges.
     - name: Ensure tmachine has subordinate IDs
