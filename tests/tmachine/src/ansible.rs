@@ -27,19 +27,34 @@ impl ExtraVars {
         vars: impl IntoIterator<Item = (&'a String, &'a String)>,
     ) -> Result<Self> {
         let artifacts = std::env::var_os(ARTIFACTS).map(PathBuf::from);
-        let inputs = inputs
-            .into_iter()
-            .map(|(name, value)| {
-                let path = resolve_input_in(artifacts.as_deref(), value)
-                    .with_context(|| format!("input {name:?}"))?;
-                Ok((name.clone(), path))
-            })
-            .collect::<Result<_>>()?;
-        let vars = vars
-            .into_iter()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        Ok(Self { inputs, vars })
+        let mut resolved = Self::default();
+        for (name, value) in inputs {
+            ensure!(
+                name != "ansible_port",
+                "ansible_port is reserved for tmachine's SSH forward"
+            );
+            let path = resolve_input_in(artifacts.as_deref(), value)
+                .with_context(|| format!("input {name:?}"))?;
+            ensure!(
+                resolved.inputs.insert(name.clone(), path).is_none(),
+                "duplicate input {name}"
+            );
+        }
+        for (name, value) in vars {
+            ensure!(
+                name != "ansible_port",
+                "ansible_port is reserved for tmachine's SSH forward"
+            );
+            ensure!(
+                !resolved.inputs.contains_key(name),
+                "{name} appears in both inputs and vars"
+            );
+            ensure!(
+                resolved.vars.insert(name.clone(), value.clone()).is_none(),
+                "duplicate variable {name}"
+            );
+        }
+        Ok(resolved)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -118,6 +133,20 @@ pub async fn run(playbook: &Path, extra_vars: &ExtraVars) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_vars_cannot_shadow_inputs_or_the_ssh_port() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let inputs = BTreeMap::from([("path".to_owned(), file.path().to_owned())]);
+        let vars = BTreeMap::from([("path".to_owned(), "other".to_owned())]);
+        assert!(ExtraVars::resolve(&inputs, &vars).is_err());
+        let port = BTreeMap::from([("ansible_port".to_owned(), "22".to_owned())]);
+        assert!(ExtraVars::resolve([], &port).is_err());
+        assert!(
+            ExtraVars::resolve([(&"ansible_port".to_owned(), &file.path().to_owned())], [])
+                .is_err()
+        );
+    }
 
     #[test]
     fn inputs_resolve_under_the_artifacts_directory_or_fail() {

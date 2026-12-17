@@ -12,13 +12,10 @@ pub(super) struct QemuImage {
 
 impl QemuImage {
     pub(super) async fn create(base_image: &Path, path: PathBuf) -> Result<Self> {
-        if path.exists() {
-            return Ok(Self { path });
-        }
-
         let base_image = std::fs::canonicalize(base_image)
             .with_context(|| format!("canonicalize backing disk {}", base_image.display()))?;
         let status = Command::new("qemu-img")
+            .kill_on_drop(true)
             .args(["create", "-f", "qcow2", "-F", "qcow2", "-b"])
             .arg(&base_image)
             .arg(&path)

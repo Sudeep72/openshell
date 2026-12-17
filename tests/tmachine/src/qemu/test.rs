@@ -16,10 +16,10 @@ pub async fn test(
     installer: &Installer,
     testsuite: &Testsuite,
 ) -> Result<()> {
-    let extra_vars = ExtraVars::resolve(&testsuite.inputs, &testsuite.vars)
+    let extra_vars = ExtraVars::resolve(&testsuite.hook.inputs, &testsuite.hook.vars)
         .with_context(|| format!("testsuite {}", testsuite.name))?;
     let session = Session::up(env_disk, environment, installer).await?;
-    run_playbooks(&testsuite.playbooks, &extra_vars).await?;
+    run_playbooks(&testsuite.hook.playbooks, &extra_vars).await?;
 
     if testsuite.interactive {
         println!("Opening an SSH shell in the tmachine VM.");

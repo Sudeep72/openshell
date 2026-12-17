@@ -159,26 +159,21 @@ impl Session {
 
 /// Wait until the VM accepts SSH and `tmachine-ready.target` reaches active.
 pub(super) async fn wait_for_guest_ready(vm: &mut QemuVm, disk: &EnvironmentDisk) -> Result<()> {
-    let output = wait_for_ssh(vm, disk.layers.is_some())
+    let output = wait_for_ssh(vm)
         .await
         .with_context(|| format!("guest console:\n{}", vm.console_tail()))?;
     // A partial archive may omit the very units that would gate readiness.
-    if let Some(expected) = &disk.layers {
-        ensure!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == expected,
-            "guest did not apply expected layers {expected}:\n{}",
-            vm.console_tail()
-        );
-    }
+    let expected = &disk.layers;
+    ensure!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == expected,
+        "guest did not apply expected layers {expected}:\n{}",
+        vm.console_tail()
+    );
     wait_for_ready_target(vm).await
 }
 
-async fn wait_for_ssh(vm: &mut QemuVm, layered: bool) -> Result<Output> {
-    let probe: &[&str] = if layered {
-        &["cat", "/etc/tmachine-layers"]
-    } else {
-        &["true"]
-    };
+async fn wait_for_ssh(vm: &mut QemuVm) -> Result<Output> {
+    let probe = &["cat", "/etc/tmachine-layers"];
     let started = Instant::now();
     loop {
         if let Some(status) = vm.try_wait() {
@@ -190,9 +185,7 @@ async fn wait_for_ssh(vm: &mut QemuVm, layered: bool) -> Result<Output> {
         match ssh_exec_timeout(probe, SSH_PROBE_TIMEOUT).await {
             // SSH reports transport errors as 255. A missing marker is a
             // guest error, not a reason to retry until the SSH timeout.
-            Ok(output)
-                if output.status.success() || (layered && output.status.code() == Some(1)) =>
-            {
+            Ok(output) if output.status.success() || output.status.code() == Some(1) => {
                 return Ok(output);
             }
             Ok(_) | Err(_) if started.elapsed() < SSH_READY_TIMEOUT => {
@@ -256,10 +249,8 @@ pub(super) async fn poweroff_guest() -> Result<()> {
         SSH_PROBE_TIMEOUT,
     )
     .await?;
-    // Exit 0 means the job was queued; exit 255 can happen if sshd closes the
-    // connection immediately as shutdown starts.
     ensure!(
-        output.status.success() || output.status.code() == Some(255),
+        output.status.success(),
         "guest poweroff exited with {}: {}",
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
