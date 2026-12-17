@@ -471,7 +471,8 @@ jobs:
         env:
           SYSTEM: ${{ matrix.platform.system }}
         run: |
-          checks=(".#checks.${SYSTEM}.tmachine-assemble" ".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
+          # A cached check result need not bring along the disk that --rebuild compares.
+          checks=(".#checks.${SYSTEM}.tmachine-assemble" ".#checks.${SYSTEM}.tmachine-assemble.disk" ".#checks.${SYSTEM}.tmachine-layers" ".#checks.${SYSTEM}.tmachine-flake-module")
           nix build --no-link "${checks[@]}" || nix build --no-link "${checks[@]}"
           # Rebuilding identical layers must produce the same disk.
           nix build --no-link --rebuild ".#checks.${SYSTEM}.tmachine-assemble.disk"
