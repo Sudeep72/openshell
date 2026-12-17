@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{Context, Result, bail, ensure};
 use blake3::Hasher;
 
-use super::layer::hash_file;
+use super::layer::{hash_file, hash_files};
 
 /// The environment variable naming a program that prints an environment's
 /// directory, given its name (see [`EnvironmentDisk::resolve`]).
@@ -20,48 +21,62 @@ pub const RESOLVE_ENVIRONMENT: &str = "TMACHINE_RESOLVE_ENVIRONMENT";
 pub struct EnvironmentDisk {
     dir: PathBuf,
     pub(super) root_args: String,
-    pub(super) layers: Option<String>,
+    pub(super) layers: String,
+    inputs: Option<PathBuf>,
 }
 
 impl EnvironmentDisk {
-    /// Use the environment directory `dir`, which must hold `rootfs.qcow2`,
-    /// `vmlinuz`, `initrd` and `root-args`. Layered environments also have `layers.tar` and
-    /// its digest in `identity`. Either layout may include `inputs.ext4`.
+    /// Open a complete environment. Only the image inputs disk is optional.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let dir = dir
             .canonicalize()
             .with_context(|| format!("environment directory {}", dir.display()))?;
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+        let identity =
+            std::fs::read_to_string(dir.join("identity")).context("read environment identity")?;
+        let mut hashes = BTreeMap::new();
+        for line in identity.lines() {
+            let (hash, file) = line
+                .split_once("  ")
+                .context("invalid environment identity")?;
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid {file} digest"
+            );
+            ensure!(
+                hashes.insert(file, hash).is_none(),
+                "duplicate digest for {file}"
+            );
+        }
+        for file in [
+            "rootfs.qcow2",
+            "vmlinuz",
+            "initrd",
+            "root-args",
+            "layers.tar",
+        ] {
+            ensure!(hashes.contains_key(file), "missing {file} digest");
             ensure!(
                 dir.join(file).is_file(),
                 "environment directory {} has no {file}",
                 dir.display()
             );
         }
-        let archive = dir.join("layers.tar");
-        let identity = dir.join("identity");
-        let layers = if identity.exists() {
-            std::fs::read_to_string(&identity)?
-                .lines()
-                .find_map(|line| line.strip_suffix("  layers.tar").map(str::to_owned))
-        } else {
-            None
-        };
-        if let Some(hash) = &layers {
-            ensure!(
-                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
-                "invalid layers.tar digest"
-            );
-            let size = archive.metadata().context("missing layers.tar")?.len();
-            ensure!(size > 0 && size % 512 == 0, "invalid layers.tar size");
-        } else {
-            ensure!(!archive.exists(), "missing layers.tar digest in identity");
-        }
+        let layers = hashes["layers.tar"].to_owned();
+        let size = dir.join("layers.tar").metadata()?.len();
+        ensure!(size > 0 && size % 512 == 0, "invalid layers.tar size");
+        let inputs = dir.join("inputs.ext4");
+        let declared = hashes.contains_key("inputs.ext4");
+        ensure!(
+            declared == inputs.is_file(),
+            "inputs.ext4 does not match environment identity"
+        );
+        let inputs = declared.then_some(inputs);
         let root_args = std::fs::read_to_string(dir.join("root-args")).context("read root-args")?;
         Ok(Self {
             dir,
             layers,
+            inputs,
             root_args,
         })
     }
@@ -117,12 +132,8 @@ impl EnvironmentDisk {
         &self.dir
     }
 
-    /// Identifies the environment's files, for the install cache, whose
-    /// overlays name the distro disk by its canonical path: that path, and the
-    /// digest the Nix assembly writes to `identity`, or else a hash of the
-    /// files. Not the store path: the bases and package-manager layers aren't
-    /// reproducible, so a rebuilt environment can hold different bytes at the
-    /// same path.
+    /// Overlays reference the canonical backing path. Include the manifest
+    /// too, since a rebuilt distro or package layer can change at that path.
     pub(super) fn identity(&self) -> Result<Vec<u8>> {
         let rootfs = self.rootfs();
         let backing = rootfs
@@ -132,21 +143,18 @@ impl EnvironmentDisk {
         let backing = backing.as_os_str().as_encoded_bytes();
         hasher.update(&(backing.len() as u64).to_le_bytes());
         hasher.update(backing);
-        let identity = self.dir.join("identity");
-        if identity.is_file() {
-            hash_file(&mut hasher, &identity)
-                .with_context(|| format!("hash {}", identity.display()))?;
-            return Ok(hasher.finalize().as_bytes().to_vec());
-        }
-        let files = [
-            Some(self.rootfs()),
-            Some(self.kernel()),
-            Some(self.initrd()),
-            Some(self.dir.join("root-args")),
-            self.inputs(),
-        ];
-        for file in files.into_iter().flatten() {
-            hash_file(&mut hasher, &file).with_context(|| format!("hash {}", file.display()))?;
+        hash_file(&mut hasher, &self.dir.join("identity"))?;
+        // A copied --environment-dir can change without regenerating its manifest.
+        if !self.dir.starts_with("/nix/store") {
+            let mut files = vec![
+                rootfs,
+                self.kernel(),
+                self.initrd(),
+                self.dir.join("root-args"),
+                self.dir.join("layers.tar"),
+            ];
+            files.extend(self.inputs());
+            hash_files(&mut hasher, &files)?;
         }
         Ok(hasher.finalize().as_bytes().to_vec())
     }
@@ -164,8 +172,7 @@ impl EnvironmentDisk {
     }
 
     pub(super) fn inputs(&self) -> Option<PathBuf> {
-        let inputs = self.dir.join("inputs.ext4");
-        inputs.exists().then_some(inputs)
+        self.inputs.clone()
     }
 }
 
@@ -183,9 +190,18 @@ mod tests {
     }
 
     fn boot_files(dir: &Path) {
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd", "root-args"] {
-            std::fs::write(dir.join(file), file).unwrap();
+        let mut manifest = String::new();
+        for file in [
+            "rootfs.qcow2",
+            "vmlinuz",
+            "initrd",
+            "root-args",
+            "layers.tar",
+        ] {
+            std::fs::write(dir.join(file), [0; 512]).unwrap();
+            manifest.push_str(&format!("{}  {file}\n", "a".repeat(64)));
         }
+        std::fs::write(dir.join("identity"), manifest).unwrap();
     }
 
     fn resolver(dir: &Path, script: &str) -> PathBuf {
@@ -259,20 +275,13 @@ mod tests {
         let root = dir.path();
         boot_files(root);
         let archive = root.join("layers.tar");
-        std::fs::write(&archive, [0; 512]).unwrap();
+        let identity = root.join("identity");
+        let manifest = std::fs::read_to_string(&identity).unwrap();
+        std::fs::write(&identity, manifest.replace("layers.tar", "other")).unwrap();
         assert!(EnvironmentDisk::open(root).is_err());
-        let manifest = |hash: &str| {
-            std::fs::write(root.join("identity"), format!("{hash}  layers.tar\n")).unwrap();
-        };
-        manifest("invalid");
+        std::fs::write(&identity, manifest.replace(&"a".repeat(64), "invalid")).unwrap();
         assert!(EnvironmentDisk::open(root).is_err());
-        manifest(&"a".repeat(64));
-        let first = EnvironmentDisk::open(root).unwrap().identity().unwrap();
-        manifest(&"b".repeat(64));
-        assert_ne!(
-            first,
-            EnvironmentDisk::open(root).unwrap().identity().unwrap()
-        );
+        std::fs::write(&identity, manifest).unwrap();
         std::fs::write(&archive, [0; 511]).unwrap();
         assert!(EnvironmentDisk::open(root).is_err());
         std::fs::remove_file(&archive).unwrap();
@@ -290,15 +299,26 @@ mod tests {
     }
 
     #[test]
-    fn identity_uses_the_assembly_digest() {
-        // A rebuilt environment at the same path gets a new digest.
+    fn declared_inputs_are_required_and_mutations_invalidate_the_cache() {
         let dir = tempfile::tempdir().unwrap();
-        boot_files(dir.path());
-        std::fs::write(dir.path().join("identity"), "first").unwrap();
-        let disk = EnvironmentDisk::open(dir.path()).unwrap();
+        let root = dir.path();
+        boot_files(root);
+        let inputs = root.join("inputs.ext4");
+        std::fs::write(&inputs, "first").unwrap();
+        assert!(EnvironmentDisk::open(root).is_err());
+        let identity = root.join("identity");
+        let manifest = std::fs::read_to_string(&identity).unwrap();
+        std::fs::write(
+            &identity,
+            format!("{manifest}{}  inputs.ext4\n", "b".repeat(64)),
+        )
+        .unwrap();
+        let disk = EnvironmentDisk::open(root).unwrap();
         let before = disk.identity().unwrap();
-        std::fs::write(dir.path().join("identity"), "rebuilt").unwrap();
+        std::fs::write(&inputs, "other").unwrap();
         assert_ne!(before, disk.identity().unwrap());
+        std::fs::remove_file(inputs).unwrap();
+        assert!(EnvironmentDisk::open(root).is_err());
     }
 
     #[test]

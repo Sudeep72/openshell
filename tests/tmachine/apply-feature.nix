@@ -82,6 +82,8 @@ let
       fail "put container and driverSettings inside a docker or podman implementation"
     else if unknown != [ ] then
       fail "unknown field ${prefix}${builtins.head unknown}"
+    else if impl ? driverSettings && builtins.match "[a-z0-9][a-z0-9-]*" name == null then
+      fail "${prefix}driverSettings requires a feature name matching ^[a-z0-9][a-z0-9-]*$"
     else if impl ? container && !builtins.isAttrs impl.container then
       fail "${prefix}container must be an attribute set"
     else if unknownContainer != [ ] then
@@ -149,7 +151,6 @@ else
         symlinks
         units
         ;
-      distro = target.distro;
       nativeBuildInputs = feature.nativeBuildInputs or [ ];
       extraBuild = feature.extraBuild or "";
     });

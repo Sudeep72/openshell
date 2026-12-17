@@ -220,6 +220,9 @@ installers. The Kubernetes driver suite (`tests/suites/drivers/kubernetes`) runs
 each package on the k3s installers that configure the chart the way it needs,
 such as `k3s-workspace-managed` or `k3s-credentials-vault` (see `TESTING.md`).
 The Kubernetes driver suite runs only in `Branch E2E Checks`.
+The required core E2E result also checks five tmachine boots: Ubuntu, Fedora,
+rootful Docker on Ubuntu, and rootful and rootless Podman on Fedora.
+Without a Cachix write token, each job builds any missing tools locally.
 
 One opt-in label enables the long-running E2E suites:
 

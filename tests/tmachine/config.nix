@@ -28,7 +28,7 @@ let
   qemu = qemuPkgs.qemu_test;
   assemble = import ./assemble.nix { inherit pkgs; };
   layers = import ./layers.nix {
-    inherit pkgs guestInputs images;
+    inherit pkgs guestInputs;
   };
   packages = import ./packages.nix {
     inherit
@@ -88,24 +88,28 @@ let
     # their dependencies. The stock Fedora image ships Podman.
     ubuntu = {
       machine = "ubuntu";
-      layers = layers.bootLayers.ubuntu;
+      layers = [ layers.boot.ubuntu ];
     };
     fedora = {
       machine = "fedora";
-      layers = layers.bootLayers.fedora;
+      layers = [ layers.boot.fedora ];
     };
     ubuntu-docker-rootful = {
       machine = "ubuntu";
       runtime = "docker";
       rootless = false;
-      layers = layers.bootLayers.ubuntu ++ [
+      layers = [
+        layers.boot.ubuntu
         packages.ubuntuDocker
         layers.baseDocker
       ];
     };
     ubuntu-k3s = {
       machine = "ubuntu";
-      layers = layers.bootLayers.ubuntu ++ [ layers.baseK3s ];
+      layers = [
+        layers.boot.ubuntu
+        layers.baseK3s
+      ];
       runtime = "k3s";
       images = layers.k3sImages;
     };
@@ -113,7 +117,8 @@ let
       machine = "fedora";
       runtime = "podman";
       rootless = false;
-      layers = layers.bootLayers.fedora ++ [
+      layers = [
+        layers.boot.fedora
         packages.fedora
         layers.basePodmanRootful
       ];
@@ -122,7 +127,8 @@ let
       machine = "fedora";
       runtime = "podman";
       rootless = true;
-      layers = layers.bootLayers.fedora ++ [
+      layers = [
+        layers.boot.fedora
         packages.fedora
         layers.basePodmanRootless
       ];
@@ -231,6 +237,7 @@ in
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
     inherit
+      assemble
       pkgs
       layers
       library

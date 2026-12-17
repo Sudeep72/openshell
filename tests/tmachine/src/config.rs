@@ -22,11 +22,11 @@ pub struct Environment {
     /// Optional install-time Ansible hook for environment fixtures built from
     /// the commit under test (e.g., `middleware-http-hooks`).
     #[serde(default)]
-    pub install: Option<EnvironmentInstall>,
+    pub install: Option<Playbooks>,
 }
 
 #[derive(Clone, Deserialize)]
-pub struct EnvironmentInstall {
+pub struct Playbooks {
     pub playbooks: Vec<PathBuf>,
     #[serde(default)]
     pub inputs: BTreeMap<String, PathBuf>,
@@ -37,22 +37,15 @@ pub struct EnvironmentInstall {
 #[derive(Clone, Deserialize)]
 pub struct Installer {
     pub name: String,
-    pub playbooks: Vec<PathBuf>,
-    /// Files passed to the playbooks as extra-vars: absolute (store) paths,
-    /// or paths relative to the artifacts directory. Each must exist.
-    pub inputs: BTreeMap<String, PathBuf>,
-    /// Literal extra-vars.
-    #[serde(default)]
-    pub vars: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub hook: Playbooks,
 }
 
 #[derive(Clone, Deserialize)]
 pub struct Testsuite {
     pub name: String,
-    pub playbooks: Vec<PathBuf>,
-    pub inputs: BTreeMap<String, PathBuf>,
-    #[serde(default)]
-    pub vars: BTreeMap<String, String>,
+    #[serde(flatten)]
+    pub hook: Playbooks,
     #[serde(default)]
     pub interactive: bool,
 }

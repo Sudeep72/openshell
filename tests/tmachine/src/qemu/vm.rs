@@ -121,7 +121,13 @@ impl QemuVm {
 
     /// Ask the guest to power off over QMP (used as fallback if SSH poweroff
     /// cannot be delivered).
-    pub(super) async fn shutdown_qmp(&self) -> Result<()> {
+    pub(super) async fn shutdown_qmp(&mut self) -> Result<()> {
+        // SSH 255 can mean either a transport failure or sshd stopping mid-reply.
+        // Give a shutting-down guest a chance to exit before sending ACPI poweroff.
+        if let Ok(status) = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await {
+            status.context("wait for QEMU after SSH disconnect")?;
+            return Ok(());
+        }
         let stream = UnixStream::connect(self.runtime_dir.path().join("qmp.sock"))
             .await
             .context("connect to QMP")?;
@@ -199,8 +205,8 @@ fn command(
         "ttyS0"
     };
     let mut append = format!("{} rw console={console}", env_disk.root_args.trim());
-    let layers = env_disk.layers.as_ref().filter(|_| first_boot);
-    if let Some(digest) = layers {
+    if first_boot {
+        let digest = &env_disk.layers;
         append.push_str(&format!(
             " panic=1 init=/usr/local/sbin/tmachine-init tmachine.layers={digest}"
         ));
@@ -252,7 +258,7 @@ fn command(
             .arg("virtio-blk-pci,drive=inputs");
     }
 
-    if layers.is_some() {
+    if first_boot {
         command
             .arg("-drive")
             .arg(format!(
