@@ -10,27 +10,28 @@ args@{ tmachineLib, ... }:
   {
     name = "oidc";
     # Only built and used on Docker so far.
-    runtimes = [ "docker" ];
-    dirs = tmachineLib.homeDirs "home/tmachine/.config/systemd/user/openshell-gateway.service.d";
-    files = [
-      {
-        path = "usr/local/libexec/openshell-test/operator-client-cert";
-        src = "${../../fixtures/operator-client-cert.sh}";
-        mode = "0755";
-      }
-      {
-        path = "home/tmachine/.config/systemd/user/openshell-gateway.service.d/oidc-operator.conf";
-        content = "[Service]\nExecStartPre=/usr/local/libexec/openshell-test/operator-client-cert\n";
-        uid = 1000;
-        gid = 1000;
-      }
-      (tmachineLib.gatewayOverrideFile "oidc" (builtins.readFile ./gateway.toml))
-      (tmachineLib.testEnvFile "oidc" {
-        OPENSHELL_TEST_KEYCLOAK_USER_USERNAME = "user@test";
-        OPENSHELL_TEST_KEYCLOAK_USER_PASSWORD = "user";
-        OPENSHELL_TEST_KEYCLOAK_USER_B_USERNAME = "user-b@test";
-        OPENSHELL_TEST_KEYCLOAK_USER_B_PASSWORD = "user-b";
-      })
-    ];
+    docker = {
+      dirs = tmachineLib.homeDirs "home/tmachine/.config/systemd/user/openshell-gateway.service.d";
+      files = [
+        {
+          path = "usr/local/libexec/openshell-test/operator-client-cert";
+          src = "${../../fixtures/operator-client-cert.sh}";
+          mode = "0755";
+        }
+        {
+          path = "home/tmachine/.config/systemd/user/openshell-gateway.service.d/oidc-operator.conf";
+          content = "[Service]\nExecStartPre=/usr/local/libexec/openshell-test/operator-client-cert\n";
+          uid = 1000;
+          gid = 1000;
+        }
+        (tmachineLib.gatewayOverrideFile "oidc" (builtins.readFile ./gateway.toml))
+        (tmachineLib.testEnvFile "oidc" {
+          OPENSHELL_TEST_KEYCLOAK_USER_USERNAME = "user@test";
+          OPENSHELL_TEST_KEYCLOAK_USER_PASSWORD = "user";
+          OPENSHELL_TEST_KEYCLOAK_USER_B_USERNAME = "user-b@test";
+          OPENSHELL_TEST_KEYCLOAK_USER_B_PASSWORD = "user-b";
+        })
+      ];
+    };
   }
 ]

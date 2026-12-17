@@ -7,8 +7,7 @@
 }:
 let
   lib = pkgs.lib;
-  featureFields = [
-    "name"
+  commonFields = [
     "files"
     "dirs"
     "symlinks"
@@ -16,9 +15,6 @@ let
     "nativeBuildInputs"
     "extraBuild"
     "images"
-    "container"
-    "driverSettings"
-    "runtimes"
     "install"
   ];
   containerFields = [
@@ -30,24 +26,51 @@ let
     "volumes"
     "args"
   ];
-  containerRuntimes = builtins.attrNames fixtures;
+  engines = builtins.attrNames fixtures;
+  runtimes = engines ++ [ "k3s" ];
+  engineFields = commonFields ++ [
+    "container"
+    "driverSettings"
+  ];
 
 in
-feature: target:
+declaration: target:
 let
-  name = feature.name or (throw "tmachine: a feature has no name");
+  name = declaration.name or (throw "tmachine: a feature has no name");
   fail = msg: throw "tmachine: feature ${name}: ${msg}";
-  unknown = lib.subtractLists featureFields (builtins.attrNames feature);
-  unknownContainer = lib.subtractLists containerFields (
-    builtins.attrNames (feature.container or { })
-  );
+  body = removeAttrs declaration [ "name" ];
+  fields = builtins.attrNames body;
+  implementations = lib.intersectLists runtimes fields;
+  runtimeSpecific = implementations != [ ];
+  unexpected = lib.subtractLists runtimes fields;
   runtimeName =
     if target.runtime == null then "a base without a container runtime" else target.runtime;
-  runtimes = feature.runtimes or null;
+
+  # Check field names without building any unselected implementation.
+  validate =
+    runtime: impl:
+    let
+      allowed = if builtins.elem runtime engines then engineFields else commonFields;
+      unknown = lib.subtractLists allowed (builtins.attrNames impl);
+      unknownContainer = lib.subtractLists containerFields (builtins.attrNames (impl.container or { }));
+      prefix = if runtime == null then "" else "${runtime}.";
+    in
+    if !builtins.isAttrs impl then
+      fail "${runtime} must be an implementation attribute set"
+    else if runtime == null && (impl ? container || impl ? driverSettings) then
+      fail "put container and driverSettings inside a docker or podman implementation"
+    else if unknown != [ ] then
+      fail "unknown field ${prefix}${builtins.head unknown}"
+    else if impl ? container && !builtins.isAttrs impl.container then
+      fail "${prefix}container must be an attribute set"
+    else if unknownContainer != [ ] then
+      fail "unknown container field ${prefix}container.${builtins.head unknownContainer}"
+    else
+      true;
+
+  feature = if runtimeSpecific then body.${target.runtime} else body;
   container = feature.container or null;
   driverSettings = feature.driverSettings or null;
-  needsEngine = container != null || driverSettings != null;
-  runtimeSpecific = needsEngine || runtimes != null;
 
   containerSpec =
     if container == null then
@@ -76,15 +99,16 @@ let
   units = feature.units or [ ] ++ containerSpec.units or [ ];
   empty = files == [ ] && dirs == [ ] && symlinks == [ ] && units == [ ];
 in
-if unknown != [ ] then
-  fail "unknown field ${lib.concatStringsSep ", " unknown} (known: ${lib.concatStringsSep ", " featureFields})"
-else if unknownContainer != [ ] then
-  fail "unknown container field ${lib.concatStringsSep ", " unknownContainer}"
-else if runtimes != null && !builtins.elem target.runtime runtimes then
-  fail "runs on ${lib.concatStringsSep " or " runtimes}, not ${runtimeName}"
-else if needsEngine && !builtins.elem target.runtime containerRuntimes then
-  fail "needs Docker or Podman, not ${runtimeName}"
+if runtimeSpecific && unexpected != [ ] then
+  fail "only runtime implementations may appear beside name; unexpected ${lib.concatStringsSep ", " unexpected}"
+else if runtimeSpecific && !builtins.elem target.runtime implementations then
+  fail "runs on ${lib.concatStringsSep " or " implementations}, not ${runtimeName}"
 else
+  assert
+    if runtimeSpecific then
+      builtins.all (rt: validate rt body.${rt}) implementations
+    else
+      validate null body;
   {
     layers = lib.optional (!empty) (mkLayer {
       name =
