@@ -67,16 +67,36 @@
     # Rootful containers run under Ubuntu's containers-default AppArmor profile,
     # which denies the ptrace and signal operations the sandbox supervisor
     # needs, so the sandbox never becomes healthy. Rootless containers are not
-    # confined by it. Run the sandboxes unconfined until the driver has a
-    # profile that allows them.
-    - name: Run rootful sandboxes without the default AppArmor profile
+    # confined by it. Load a profile that adds those operations between the
+    # sandbox's own processes, and run the sandboxes under it.
+    - name: Install the OpenShell Podman AppArmor profile
+      become: true
+      ansible.builtin.copy:
+        src: openshell-podman.apparmor
+        dest: /etc/apparmor.d/openshell-podman
+        owner: root
+        group: root
+        mode: "0644"
+      when: ubuntu_podman_mode == 'rootful'
+
+    - name: Load the OpenShell Podman AppArmor profile
+      become: true
+      ansible.builtin.command:
+        argv:
+          - apparmor_parser
+          - --replace
+          - /etc/apparmor.d/openshell-podman
+      changed_when: true
+      when: ubuntu_podman_mode == 'rootful'
+
+    - name: Run rootful sandboxes under the OpenShell AppArmor profile
       ansible.builtin.include_role:
         name: gateway_overrides
       vars:
         gateway_overrides_name: podman-apparmor
         gateway_overrides_content: |
           [openshell.drivers.podman]
-          app_armor_profile = "Unconfined"
+          app_armor_profile = "Localhost/openshell-podman"
       when: ubuntu_podman_mode == 'rootful'
 
     - name: Report the installed Podman version
