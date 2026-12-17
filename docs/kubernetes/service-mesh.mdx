@@ -60,6 +60,27 @@ must be checked from a real, mediated workload process. The example test verifie
 that the proxy connects while a workload connection to the same endpoint is denied.
 NetworkPolicies are additive: inspect other policies that could broaden egress.
 
+### Proxy management listeners
+
+An injected proxy shares the workload Pod's loopback network. OpenShell does not
+isolate the proxy's management interfaces from workload processes in this
+configuration. Depending on the Istio version and listener settings, the workload
+may reach these endpoints:
+
+| Listener | Accepted exposure |
+| --- | --- |
+| Envoy admin, TCP 15000 | Server information, cluster/endpoint topology in configuration dumps, logging controls, and proxy shutdown |
+| Istio agent, TCP 15020/15021 | Agent metrics and readiness endpoints |
+| Envoy metrics, TCP 15090 | Proxy metrics |
+
+Treat proxy configuration metadata as visible to the workload, and assume a
+workload can disrupt its own proxy. Do not place unrelated credentials or
+sensitive application data in proxy configuration. The required boundary is that
+workload ingress and egress remain supervisor-mediated, including attempts to
+use the proxy as a forwarding path. The verification suite records read-only
+management probes without exporting configuration dumps or invoking shutdown;
+management visibility is not an isolation guarantee provided by this option.
+
 ## Prepare the sidecar environment
 
 Use a disposable cluster or isolated installation for the example and its verification resources:
@@ -114,7 +135,24 @@ proxy.istio.io/config: '{"proxyMetadata":{"ISTIO_META_DNS_CAPTURE":"false"}}'
 
 This does not disable sidecar interception or mesh mTLS. The example resolves
 `istiod.istio-system.svc` through a hostname alias instead of granting general
-workload access to cluster DNS. Update the alias if the Istiod Service IP changes.
+workload access to cluster DNS.
+
+The IP alias is required by this example's bootstrap path. The workload Pod uses
+`dnsPolicy: None` with only `127.0.0.53`, OpenShell's virtual resolver. Its DNS
+queries are served through the supervisor connection, and the resolver accepts
+only sockets registered by the sandbox's mediation layer. The injected proxy's
+own DNS sockets are not registered there. The proxy also needs Istiod before the
+mesh connection used by supervisor traffic is available, so reusing that path
+would introduce a bootstrap dependency cycle. The alias supplies Istiod's Service IP without opening
+another DNS path; Istio still verifies the server using its hostname and CA.
+
+This is an OpenShell bootstrap constraint, not an Istio requirement to use IPs.
+A DNS-based deployment would need a separate resolver configuration for the proxy
+and narrowly scoped DNS egress, independently of the workload's resolver. This
+example does not provide that additional path. If the Istiod Service is recreated
+with a different IP, update the alias in the gateway values before starting or
+restarting affected sandboxes. Existing proxy processes may need replacement to
+pick up the new mapping.
 
 ### Allow the proxy to contact Istiod
 
@@ -293,6 +331,7 @@ remain for inspection.
 | Direct Istiod, external IP, receiver, or supervisor-control connection | Workload receives a policy denial |
 | Local proxy HTTP and CONNECT probes | No bypass request reaches the receiver |
 | Proxy token and credential sockets | Inaccessible to workload processes |
+| Proxy management listeners on 15000/15020/15021/15090 | Read-only status observations; visibility and proxy availability are accepted shared-loopback exposure |
 | Direct workload application ingress | External client cannot receive an application response |
 | Stop/start | The replacement workload passes the same checks |
 
@@ -365,7 +404,7 @@ supervisors, warm pools, user namespaces, and the optional app listener.
 | Symptom | Inspect |
 | --- | --- |
 | Unknown `trusted_sidecar` field | Gateway image predates the option |
-| Projected-token or sidecar-contract admission rejection | Actual proxy image, UID/GID, token projection, and volume mounts compared with the contract |
+| Projected-token or sidecar-contract admission rejection | Actual proxy reported admission rule (for example `proxy.image`, `proxy.uid`, or `token.audience`), then the admitted Pod and configured contract |
 | Malformed TCP DNS probe | Pod DNS-capture configuration and the OpenShell resolver |
 | Proxy cannot obtain configuration or certificates | Istiod hostname alias, destination selectors, TCP 15012 allowance, and certificate trust |
 | Injected Pods are ready but the control handshake stalls | `tcp-boundary` Service port naming and protocol inspection |

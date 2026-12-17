@@ -569,8 +569,10 @@ in those namespaces as well.
 For service meshes, consult the published Kubernetes service-mesh guide. Check
 that the control Service declares `tcp-boundary`; the runtime initiates TCP but
 remains the TLS server, so protocol sniffing can stall the peer's ClientHello.
-If an injected sidecar is rejected, compare its image, identity, token projection,
-and mounts with the administrator's `trusted_sidecar` contract. Bootstrap
+If an injected sidecar is rejected, start with the reported admission rule and
+field, then compare the admitted Pod with the administrator's `trusted_sidecar`
+contract. Injected helpers cannot mount driver-owned workload storage or reference
+bootstrap credentials. Bootstrap
 connectivity and DNS capture remain mesh-specific operator settings.
 
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that

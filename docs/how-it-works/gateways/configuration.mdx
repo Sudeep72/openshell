@@ -2041,7 +2041,12 @@ validation helpers, but cannot serve as the approved proxy.
 
 All allowed sidecar volumes are private unless included in `shared_volumes`.
 Private mounts in another container, extra token projections, shared process
-namespaces, and ephemeral containers fail workload admission. Kubernetes
+namespaces, and ephemeral containers fail workload admission. Injected containers
+also cannot mount driver-owned workload storage or reference the workload's
+bootstrap Secret, including through a second volume or an environment reference.
+This contract approves one credential-bearing proxy; it is not a container-image
+allowlist for all other injected helpers. Helpers remain subject to the identity,
+capability, and private-volume restrictions. Kubernetes
 projected volumes are inherently read-only. Credential-free validation helpers
 may share the approved proxy image and identity, while workload identity checks
 and private-mount restrictions remain in force. All injected containers,
@@ -2050,7 +2055,9 @@ Linux capabilities and must drop all capabilities. The driver also validates
 the dedicated supervisor's native credential volumes and mounts after injection,
 before staging bootstrap credentials. The native supervisor's commands,
 environment, and lifecycle hooks remain driver-owned. Mesh HTTP/TCP health-probe
-rewriting is allowed; injected exec probes are rejected.
+rewriting is allowed; injected exec probes are rejected. Admission failures
+include the rejected rule and field (such as `proxy.image`, `token.audience`, or
+`supervisor.native_field: volumeMounts`) without reporting credential values.
 
 The contract does not install a mesh or grant network access. Operators own
 injection policy, control-plane connectivity, and version-specific settings.
