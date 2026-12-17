@@ -68,8 +68,6 @@ let
     "${kernelBoot}/vmlinuz"
     "-initrd"
     "${kernelBoot}/initrd"
-    "-append"
-    "root=/dev/vda rw console=${console}"
   ]
   ++ [
     "-drive"
@@ -81,6 +79,12 @@ let
     "-device"
     "virtio-blk-pci,drive=outdisk"
   ]
+  ++ pkgs.lib.optionals (kernelBoot != null) [
+    "-drive"
+    "id=layers,file=${kernelBoot}/layers.tar,format=raw,readonly=on,if=none"
+    "-device"
+    "virtio-blk-pci,drive=layers,serial=tmachine-layers"
+  ]
   ++ extraDevices;
 in
 pkgs.runCommand name
@@ -89,7 +93,8 @@ pkgs.runCommand name
       qemu
       pkgs.e2fsprogs
       pkgs.zstd
-    ];
+    ]
+    ++ pkgs.lib.optional (kernelBoot == null) pkgs.python3;
     requiredSystemFeatures = [ (if isDarwin then "apple-virt" else "kvm") ];
   }
   ''
@@ -108,9 +113,15 @@ pkgs.runCommand name
       chmod 0600 firmware-vars.fd
     ''}
 
+    ${pkgs.lib.optionalString (kernelBoot != null) ''
+      digest=$(awk '$2 == "layers.tar" { print $1 }' ${kernelBoot}/identity)
+    ''}
     ${
       pkgs.lib.optionalString (timeout != null) "timeout ${toString timeout} "
-    }${qemuBinary} ${pkgs.lib.escapeShellArgs args}
+    }${qemuBinary} ${pkgs.lib.escapeShellArgs args} \
+      ${pkgs.lib.optionalString (kernelBoot != null)
+        ''-append "root=/dev/vda rw console=${console} init=/usr/local/sbin/tmachine-init tmachine.layers=$digest"''
+      }
 
     debugfs -R "dump /DONE DONE" out.ext4
     if [ ! -f DONE ] || [ "$(cat DONE)" != "ok" ]; then

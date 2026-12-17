@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Assemble an ordered stack of .tar / .tar.zst layers into a qcow2 ext4 disk,
-# with standard tools, and a check of the result.
+# Normalize each distro once. Environments deliver only the ordered changes.
 {
   pkgs,
   qemu,
@@ -10,68 +9,57 @@
 let
   lib = pkgs.lib;
 
-  # `layers` is ordered bottom (the distro base) to top; later entries win.
-  #  1. bsdtar concatenates the layers into one pax stream.
-  #  2. mkfs.ext4 -d - writes it into a sparse ext4 image, applying
-  #     security.capability but no other xattrs.
-  #  3. collect-xattrs.py reads the same stream (through tee) and writes
-  #     debugfs commands for the rest (security.selinux, POSIX ACLs, ...).
-  #  4. qemu-img converts the image to a zstd-compressed qcow2, which holds
-  #     only the used blocks, compressed (0.4-0.8 GB instead of 1-2 GB). VMs
-  #     only read it: their writes go to an overlay.
-  # The disk is quick to assemble, so it is built locally and never
-  # substituted (and the setup-nix action keeps tmachine-env-* out of Cachix,
-  # whose storage the bases, layers and inputs disks need).
-  # Fixed so the same layers give the same disk (see E2FSPROGS_FAKE_TIME).
-  fsUuid = "6f0a3c58-5e1e-4b8a-9a9e-1b7f2f6d0c11";
+  # Combine only the changes, never the distro. GNU tar in the guest reads
+  # SCHILY xattrs. A tar stream is already aligned to QEMU's 512-byte sectors.
+  archive =
+    layers:
+    "bsdtar --format=pax --options xattrheader=SCHILY -cf layers.tar ${
+      lib.concatMapStringsSep " " (layer: "@${layer}") layers
+    }";
 
-  mkDisk =
+  # Normalize the cloud filesystem once, while the extraction VM's tar is
+  # still local to the build. mkfs drops xattrs other than capabilities.
+  normalize = size: ''
+    export LC_ALL=C.UTF-8 E2FSPROGS_FAKE_TIME=315532800
+    python3 ${./scripts/collect-xattrs.py} < rootfs.tar > xattrs.debugfs &
+    collector=$!
+    mkfs.ext4 -q -F -I 256 -L tmachine-root \
+      -U 6f0a3c58-5e1e-4b8a-9a9e-1b7f2f6d0c11 -E hash_seed=6f0a3c58-5e1e-4b8a-9a9e-1b7f2f6d0c11 \
+      -d - rootfs.ext4 ${size} < rootfs.tar
+    wait "$collector"
+    debugfs -w -f xattrs.debugfs rootfs.ext4 > /dev/null 2> debugfs.log
+    if grep -v '^debugfs [0-9]' debugfs.log; then
+      echo "debugfs failed to apply xattrs" >&2
+      exit 1
+    fi
+    mkdir -p "$out"
+    qemu-img convert -O qcow2 -c -o compression_type=zstd rootfs.ext4 "$out/rootfs.qcow2"
+  '';
+
+  mkEnvironment =
     {
       name,
+      image,
       layers,
-      size ? "16G",
-      extraCommands ? "",
+      inputs ? null,
     }:
     pkgs.runCommand name
       {
         preferLocalBuild = true;
         allowSubstitutes = false;
-        nativeBuildInputs = [
-          qemu
-          pkgs.e2fsprogs
-          pkgs.libarchive
-          pkgs.python3
-        ];
-        # bsdtar and mkfs.ext4 (both libarchive) convert names through the
-        # locale and fail on non-ASCII ones, such as CA certificate links.
+        nativeBuildInputs = [ pkgs.libarchive ];
         LC_ALL = "C.UTF-8";
-        # The same layers must give the same disk: the install cache keys on
-        # the environment's store path, and a rebuilt disk under a cached
-        # install overlay would corrupt it. mkfs.ext4 otherwise stamps a
-        # random UUID and directory hash seed, and e2fsprogs the current time.
-        E2FSPROGS_FAKE_TIME = "315532800";
       }
       ''
-        set -o pipefail
-        mkfifo stream
-        python3 ${./scripts/collect-xattrs.py} < stream > xattrs.debugfs &
-        collector=$!
-        # -p: mkfs.ext4 stops reading at the end-of-archive marker; ignore
-        # the EPIPE on the padding that follows it.
-        bsdtar --format=pax -cf - ${lib.concatMapStringsSep " " (layer: "@${layer}") layers} \
-          | tee -p stream \
-          | mkfs.ext4 -q -F -I 256 -L tmachine-root \
-            -U ${fsUuid} -E hash_seed=${fsUuid} \
-            -d - rootfs.ext4 ${size}
-        wait "$collector"
-        debugfs -w -f xattrs.debugfs rootfs.ext4 > /dev/null 2> debugfs.log
-        if grep -v '^debugfs [0-9]' debugfs.log; then
-          echo "debugfs failed to apply xattrs" >&2
-          exit 1
-        fi
         mkdir "$out"
-        qemu-img convert -O qcow2 -c -o compression_type=zstd rootfs.ext4 "$out/rootfs.qcow2"
-        ${extraCommands}
+        cd "$out"
+        for file in rootfs.qcow2 vmlinuz initrd; do
+          ln -s "${image}/$file" "$file"
+        done
+        ${archive layers}
+        ${lib.optionalString (inputs != null) "ln -s ${inputs} inputs.ext4"}
+        cat ${image}/identity > identity
+        sha256sum layers.tar ${lib.optionalString (inputs != null) "inputs.ext4"} >> identity
       '';
 
   # Two small layers covering what assembly must get right: last-wins file
@@ -82,14 +70,25 @@ let
     nativeBuildInputs = [ pkgs.python3 ];
   } "python3 ${./scripts/assemble-test-layers.py} \"$out\"";
 
-  testDisk = mkDisk {
-    name = "tmachine-assemble-test-disk";
-    layers = [
-      "${testLayers}/base.tar"
-      "${testLayers}/upper.tar"
-    ];
-    size = "16M";
-  };
+  testDisk =
+    pkgs.runCommand "tmachine-assemble-test-disk"
+      {
+        nativeBuildInputs = [
+          qemu
+          pkgs.e2fsprogs
+          pkgs.libarchive
+          pkgs.python3
+        ];
+        allowSubstitutes = false;
+      }
+      ''
+        ${archive [
+          "${testLayers}/base.tar"
+          "${testLayers}/upper.tar"
+        ]}
+        mv layers.tar rootfs.tar
+        ${normalize "16M"}
+      '';
 
   check =
     pkgs.runCommand "tmachine-assemble-check"
@@ -132,5 +131,5 @@ let
       '';
 in
 {
-  inherit mkDisk check;
+  inherit mkEnvironment normalize check;
 }

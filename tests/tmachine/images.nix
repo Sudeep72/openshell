@@ -3,6 +3,7 @@
 
 {
   pkgs,
+  assemble,
   qemuPkgs ? pkgs,
   firmwarePkgs ? pkgs,
 }:
@@ -29,6 +30,12 @@ let
         sudo: ALL=(ALL) NOPASSWD:ALL
     ssh_pwauth: true
     write_files:
+      - path: /usr/local/sbin/tmachine-init
+        permissions: '0755'
+        content: |
+          ${builtins.replaceStrings [ "\n" ] [ "\n          " ] (
+            builtins.readFile ./scripts/layer-init.sh
+          )}
       - path: /usr/local/sbin/extract-rootfs.sh
         permissions: '0755'
         content: |
@@ -141,7 +148,9 @@ let
         debugfs -R "dump /initrd $out/initrd" out.ext4
 
         debugfs -R "dump /rootfs.tar rootfs.tar" out.ext4
-        zstd -T0 -3 -f rootfs.tar -o "$out/rootfs.tar.zst"
+        python3 ${./scripts/list-dirs.py} < rootfs.tar | LC_ALL=C sort -u > "$out/dirs"
+        ${assemble.normalize "16G"}
+        (cd "$out" && sha256sum rootfs.qcow2 vmlinuz initrd > identity)
       '';
     };
 

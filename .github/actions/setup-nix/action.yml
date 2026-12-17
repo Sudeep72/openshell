@@ -38,8 +38,7 @@ runs:
         authToken: ${{ inputs.cachix-auth-token }}
         skipPush: ${{ inputs.cachix-auth-token == '' }}
         # Kept out of the shared Cachix plan, which they would fill:
-        # - tmachine environment disks, assembled locally from cached layers
-        #   in seconds;
+        # - tmachine environment directories with uncompressed delivery archives;
         # - a package-manager layer's builder disk and staging layer, which
         #   are intermediates;
         # - container images, the k3s airgap bundle and the inputs disks
