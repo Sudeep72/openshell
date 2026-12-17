@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActionId, AuthProtocolId, DispositionId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{AuthenticationEvent, OcsfEvent};
 use crate::objects::{Endpoint, HttpRequest, Service, User};
@@ -95,10 +96,7 @@ impl<'a> AuthenticationBuilder<'a> {
         let mut metadata = self.ctx.metadata(&["security_control", "host"]);
         metadata.correlation_uid = self.correlation_uid;
         let mut base = BaseEventData::new(
-            3002,
-            "Authentication",
-            3,
-            "Identity & Access Management",
+            EventClass::Authentication,
             1,
             "Logon",
             self.severity,

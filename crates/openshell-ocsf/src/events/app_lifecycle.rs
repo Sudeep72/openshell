@@ -25,15 +25,13 @@ pub struct ApplicationLifecycleEvent {
 mod tests {
     use super::*;
     use crate::enums::SeverityId;
+    use crate::events::EventClass;
     use crate::objects::Metadata;
 
     #[test]
     fn test_app_lifecycle_serialization() {
         let mut base = BaseEventData::new(
-            6002,
-            "Application Lifecycle",
-            6,
-            "Application Activity",
+            EventClass::ApplicationLifecycle,
             3,
             "Start",
             SeverityId::Informational,

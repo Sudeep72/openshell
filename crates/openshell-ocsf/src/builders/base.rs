@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{BaseEvent, OcsfEvent};
 
@@ -48,10 +49,7 @@ impl<'a> BaseEventBuilder<'a> {
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity_name.as_deref().unwrap_or("Other");
         let mut base = BaseEventData::new(
-            0,
-            "Base Event",
-            0,
-            "Uncategorized",
+            EventClass::Base,
             99,
             activity_name,
             self.severity,

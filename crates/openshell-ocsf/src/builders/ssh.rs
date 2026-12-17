@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, AuthTypeId, DispositionId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{OcsfEvent, SshActivityEvent};
 use crate::objects::{Actor, Endpoint};
@@ -134,10 +135,7 @@ impl SshActivityBuilder<'_, HasSshEndpoint> {
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.network_label().to_string();
         let mut base = BaseEventData::new(
-            4007,
-            "SSH Activity",
-            4,
-            "Network Activity",
+            EventClass::SshActivity,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

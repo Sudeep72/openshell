@@ -89,14 +89,12 @@ impl serde::Serialize for ApiActivityEvent {
 mod tests {
     use super::*;
     use crate::enums::SeverityId;
+    use crate::events::EventClass;
     use crate::objects::{AiModel, Metadata, Process, Product};
 
     fn test_api_activity() -> ApiActivityEvent {
         let mut base = BaseEventData::new(
-            6003,
-            "API Activity",
-            6,
-            "Application Activity",
+            EventClass::ApiActivity,
             99,
             "Other",
             SeverityId::Informational,

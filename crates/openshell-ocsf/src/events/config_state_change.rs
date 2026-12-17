@@ -60,15 +60,13 @@ impl Serialize for DeviceConfigStateChangeEvent {
 mod tests {
     use super::*;
     use crate::enums::{SecurityLevelId, SeverityId, StateId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_config_state_change_serialization() {
         let mut base = BaseEventData::new(
-            5019,
-            "Device Config State Change",
-            5,
-            "Discovery",
+            EventClass::DeviceConfigStateChange,
             1,
             "Log",
             SeverityId::Informational,

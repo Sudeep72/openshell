@@ -7,6 +7,7 @@ mod api_activity;
 mod app_lifecycle;
 mod authentication;
 pub(crate) mod base_event;
+mod class;
 mod config_state_change;
 mod detection_finding;
 mod http_activity;
@@ -19,6 +20,7 @@ pub use api_activity::ApiActivityEvent;
 pub use app_lifecycle::ApplicationLifecycleEvent;
 pub use authentication::AuthenticationEvent;
 pub use base_event::{BaseEvent, BaseEventData};
+pub use class::EventClass;
 pub use config_state_change::DeviceConfigStateChangeEvent;
 pub use detection_finding::DetectionFindingEvent;
 pub use http_activity::HttpActivityEvent;
@@ -84,60 +86,57 @@ impl<'de> Deserialize<'de> for OcsfEvent {
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| serde::de::Error::missing_field("class_uid"))?;
 
-        match class_uid {
-            4001 => serde_json::from_value::<NetworkActivityEvent>(value)
-                .map(Self::NetworkActivity)
-                .map_err(serde::de::Error::custom),
-            4002 => serde_json::from_value::<HttpActivityEvent>(value)
-                .map(Self::HttpActivity)
-                .map_err(serde::de::Error::custom),
-            4007 => serde_json::from_value::<SshActivityEvent>(value)
-                .map(Self::SshActivity)
-                .map_err(serde::de::Error::custom),
-            1007 => serde_json::from_value::<ProcessActivityEvent>(value)
-                .map(Self::ProcessActivity)
-                .map_err(serde::de::Error::custom),
-            3002 => serde_json::from_value::<AuthenticationEvent>(value)
-                .map(Self::Authentication)
-                .map_err(serde::de::Error::custom),
-            2004 => serde_json::from_value::<DetectionFindingEvent>(value)
-                .map(Self::DetectionFinding)
-                .map_err(serde::de::Error::custom),
-            6002 => serde_json::from_value::<ApplicationLifecycleEvent>(value)
-                .map(Self::ApplicationLifecycle)
-                .map_err(serde::de::Error::custom),
-            5019 => serde_json::from_value::<DeviceConfigStateChangeEvent>(value)
-                .map(Self::DeviceConfigStateChange)
-                .map_err(serde::de::Error::custom),
-            6003 => serde_json::from_value::<ApiActivityEvent>(value)
-                .map(Self::ApiActivity)
-                .map_err(serde::de::Error::custom),
-            0 => serde_json::from_value::<BaseEvent>(value)
-                .map(Self::Base)
-                .map_err(serde::de::Error::custom),
-            other => Err(serde::de::Error::custom(format!(
-                "unknown OCSF class_uid: {other}"
-            ))),
+        let class = u32::try_from(class_uid)
+            .ok()
+            .and_then(EventClass::from_uid)
+            .ok_or_else(|| {
+                serde::de::Error::custom(format!("unknown OCSF class_uid: {class_uid}"))
+            })?;
+
+        match class {
+            EventClass::NetworkActivity => serde_json::from_value(value).map(Self::NetworkActivity),
+            EventClass::HttpActivity => serde_json::from_value(value).map(Self::HttpActivity),
+            EventClass::SshActivity => serde_json::from_value(value).map(Self::SshActivity),
+            EventClass::ProcessActivity => serde_json::from_value(value).map(Self::ProcessActivity),
+            EventClass::Authentication => serde_json::from_value(value).map(Self::Authentication),
+            EventClass::DetectionFinding => {
+                serde_json::from_value(value).map(Self::DetectionFinding)
+            }
+            EventClass::ApplicationLifecycle => {
+                serde_json::from_value(value).map(Self::ApplicationLifecycle)
+            }
+            EventClass::DeviceConfigStateChange => {
+                serde_json::from_value(value).map(Self::DeviceConfigStateChange)
+            }
+            EventClass::ApiActivity => serde_json::from_value(value).map(Self::ApiActivity),
+            EventClass::Base => serde_json::from_value(value).map(Self::Base),
         }
+        .map_err(serde::de::Error::custom)
     }
 }
 
 impl OcsfEvent {
+    /// Returns the OCSF event class of this event.
+    #[must_use]
+    pub fn class(&self) -> EventClass {
+        match self {
+            Self::NetworkActivity(_) => EventClass::NetworkActivity,
+            Self::HttpActivity(_) => EventClass::HttpActivity,
+            Self::SshActivity(_) => EventClass::SshActivity,
+            Self::ProcessActivity(_) => EventClass::ProcessActivity,
+            Self::Authentication(_) => EventClass::Authentication,
+            Self::DetectionFinding(_) => EventClass::DetectionFinding,
+            Self::ApplicationLifecycle(_) => EventClass::ApplicationLifecycle,
+            Self::DeviceConfigStateChange(_) => EventClass::DeviceConfigStateChange,
+            Self::ApiActivity(_) => EventClass::ApiActivity,
+            Self::Base(_) => EventClass::Base,
+        }
+    }
+
     /// Returns the OCSF `class_uid` for this event.
     #[must_use]
     pub fn class_uid(&self) -> u32 {
-        match self {
-            Self::NetworkActivity(_) => 4001,
-            Self::HttpActivity(_) => 4002,
-            Self::SshActivity(_) => 4007,
-            Self::ProcessActivity(_) => 1007,
-            Self::Authentication(_) => 3002,
-            Self::DetectionFinding(_) => 2004,
-            Self::ApplicationLifecycle(_) => 6002,
-            Self::DeviceConfigStateChange(_) => 5019,
-            Self::ApiActivity(_) => 6003,
-            Self::Base(_) => 0,
-        }
+        self.class().uid()
     }
 
     /// Context-derived sandbox attribution, never request-supplied resources.

@@ -95,16 +95,14 @@ impl Serialize for NetworkActivityEvent {
 mod tests {
     use super::*;
     use crate::enums::{ActionId, DispositionId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_network_activity_serialization() {
         let event = NetworkActivityEvent {
             base: BaseEventData::new(
-                4001,
-                "Network Activity",
-                4,
-                "Network Activity",
+                EventClass::NetworkActivity,
                 1,
                 "Open",
                 SeverityId::Informational,

@@ -89,16 +89,14 @@ impl Serialize for DetectionFindingEvent {
 mod tests {
     use super::*;
     use crate::enums::{ActionId, ConfidenceId, DispositionId, RiskLevelId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_detection_finding_serialization() {
         let event = DetectionFindingEvent {
             base: BaseEventData::new(
-                2004,
-                "Detection Finding",
-                2,
-                "Findings",
+                EventClass::DetectionFinding,
                 1,
                 "Create",
                 SeverityId::High,

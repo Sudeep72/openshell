@@ -24,16 +24,14 @@ impl OcsfEvent {
 #[cfg(test)]
 mod tests {
     use crate::enums::SeverityId;
+    use crate::events::EventClass;
     use crate::events::base_event::BaseEventData;
     use crate::events::{BaseEvent, OcsfEvent};
     use crate::objects::{Metadata, Product};
 
     fn test_event() -> OcsfEvent {
         let mut base = BaseEventData::new(
-            0,
-            "Base Event",
-            0,
-            "Uncategorized",
+            EventClass::Base,
             99,
             "Other",
             SeverityId::Informational,

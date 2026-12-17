@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{HttpActivityEvent, OcsfEvent};
 use crate::objects::{Actor, Endpoint, FirewallRule, HttpRequest, HttpResponse};
@@ -207,10 +208,7 @@ impl HttpActivityBuilder<'_, HasHttpContext> {
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.http_label().to_string();
         let mut base = BaseEventData::new(
-            4002,
-            "HTTP Activity",
-            4,
-            "Network Activity",
+            EventClass::HttpActivity,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

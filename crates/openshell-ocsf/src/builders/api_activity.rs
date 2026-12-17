@@ -5,6 +5,7 @@
 
 use crate::builders::{ContextRef, EventOrigin};
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{ApiActivityEvent, OcsfEvent};
 use crate::objects::{
@@ -182,10 +183,7 @@ impl<'a> ApiActivityBuilder<'a> {
         let mut metadata = self.ctx.metadata(&profiles);
         metadata.correlation_uid = self.correlation_uid;
         let mut base = BaseEventData::new(
-            6003,
-            "API Activity",
-            6,
-            "Application Activity",
+            EventClass::ApiActivity,
             self.activity.as_u8(),
             self.activity.api_label(),
             self.severity,

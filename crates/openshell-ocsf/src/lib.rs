@@ -42,8 +42,8 @@ pub mod test_support;
 // --- Core event types ---
 pub use events::{
     ApiActivityEvent, ApplicationLifecycleEvent, AuthenticationEvent, BaseEvent, BaseEventData,
-    DetectionFindingEvent, DeviceConfigStateChangeEvent, HttpActivityEvent, NetworkActivityEvent,
-    OcsfEvent, ProcessActivityEvent, SshActivityEvent,
+    DetectionFindingEvent, DeviceConfigStateChangeEvent, EventClass, HttpActivityEvent,
+    NetworkActivityEvent, OcsfEvent, ProcessActivityEvent, SshActivityEvent,
 };
 
 // --- Enum types ---

@@ -5,6 +5,7 @@
 
 use crate::builders::{ContextRef, EventOrigin};
 use crate::enums::{ActionId, ActivityId, ConfidenceId, DispositionId, RiskLevelId, SeverityId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{DetectionFindingEvent, OcsfEvent};
 use crate::objects::{Attack, Evidence, FindingInfo, Remediation};
@@ -135,10 +136,7 @@ impl<'a> DetectionFindingBuilder<'a> {
         metadata.correlation_uid = self.correlation_uid;
 
         let mut base = BaseEventData::new(
-            2004,
-            "Detection Finding",
-            2,
-            "Findings",
+            EventClass::DetectionFinding,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

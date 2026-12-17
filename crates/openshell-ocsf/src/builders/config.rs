@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{SecurityLevelId, SeverityId, StateId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{DeviceConfigStateChangeEvent, OcsfEvent};
 
@@ -66,10 +67,7 @@ impl<'a> ConfigStateChangeBuilder<'a> {
     #[must_use]
     pub fn build(self) -> OcsfEvent {
         let mut base = BaseEventData::new(
-            5019,
-            "Device Config State Change",
-            5,
-            "Discovery",
+            EventClass::DeviceConfigStateChange,
             1,
             "Log", // activity_id=1 (Log)
             self.severity,

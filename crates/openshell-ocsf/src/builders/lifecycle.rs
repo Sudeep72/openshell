@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActivityId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{ApplicationLifecycleEvent, OcsfEvent};
 use crate::objects::Product;
@@ -34,10 +35,7 @@ impl<'a> AppLifecycleBuilder<'a> {
     pub fn build(self) -> OcsfEvent {
         let activity_name = self.activity.lifecycle_label().to_string();
         let mut base = BaseEventData::new(
-            6002,
-            "Application Lifecycle",
-            6,
-            "Application Activity",
+            EventClass::ApplicationLifecycle,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

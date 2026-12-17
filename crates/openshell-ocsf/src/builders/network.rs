@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{NetworkActivityEvent, OcsfEvent};
 use crate::objects::{Actor, ConnectionInfo, Endpoint, FirewallRule};
@@ -249,10 +250,7 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
         }
 
         let mut base = BaseEventData::new(
-            4001,
-            "Network Activity",
-            4,
-            "Network Activity",
+            EventClass::NetworkActivity,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

@@ -89,16 +89,14 @@ impl Serialize for SshActivityEvent {
 mod tests {
     use super::*;
     use crate::enums::{ActionId, AuthTypeId, DispositionId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_ssh_activity_serialization() {
         let event = SshActivityEvent {
             base: BaseEventData::new(
-                4007,
-                "SSH Activity",
-                4,
-                "Network Activity",
+                EventClass::SshActivity,
                 1,
                 "Open",
                 SeverityId::Informational,

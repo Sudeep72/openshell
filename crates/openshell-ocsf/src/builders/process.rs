@@ -5,6 +5,7 @@
 
 use crate::builders::ContextRef;
 use crate::enums::{ActionId, ActivityId, DispositionId, LaunchTypeId, SeverityId, StatusId};
+use crate::events::EventClass;
 use crate::events::base_event::BaseEventData;
 use crate::events::{OcsfEvent, ProcessActivityEvent};
 use crate::objects::{Actor, Process};
@@ -136,10 +137,7 @@ impl ProcessActivityBuilder<'_, HasActor> {
             metadata.uid = Some(uid);
         }
         let mut base = BaseEventData::new(
-            1007,
-            "Process Activity",
-            1,
-            "System Activity",
+            EventClass::ProcessActivity,
             self.activity.as_u8(),
             &activity_name,
             self.severity,

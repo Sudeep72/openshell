@@ -72,16 +72,14 @@ impl Serialize for ProcessActivityEvent {
 mod tests {
     use super::*;
     use crate::enums::{ActionId, DispositionId, LaunchTypeId, SeverityId};
+    use crate::events::EventClass;
     use crate::objects::{Metadata, Product};
 
     #[test]
     fn test_process_activity_serialization() {
         let event = ProcessActivityEvent {
             base: BaseEventData::new(
-                1007,
-                "Process Activity",
-                1,
-                "System Activity",
+                EventClass::ProcessActivity,
                 1,
                 "Launch",
                 SeverityId::Informational,
