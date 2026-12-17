@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# A feature on a k3s base (apply-feature.nix): its `kubernetes` block's
+# A k3s implementation's `kubernetes` block (apply-feature.nix): its
 # manifests, or a HelmChart for its chart, in k3s's auto-apply directory,
 # its images for k3s to import, units that wait for its workloads and run
-# its `setup` once, and its gateway settings and chart values as one Helm
-# values file that openshell-k3s.yaml applies.
+# its `setup` once, and its OpenShell chart values as a Helm values file
+# that openshell-k3s.yaml applies.
 {
   pkgs,
   unit,
   airgapImage,
-  helmGatewayConfig,
 }:
 {
   name,
+  fail,
   kubernetes,
-  gateway,
-  containerImage,
 }:
 let
   lib = pkgs.lib;
@@ -24,28 +22,20 @@ let
   chart = kubernetes.chart or null;
   ready = kubernetes.ready or [ ];
   setup = kubernetes.setup or null;
+  values = kubernetes.values or { };
   kubectl = "/usr/local/bin/k3s kubectl";
   manifestDir = "var/lib/rancher/k3s/server/manifests";
   chartFile = "openshell-test-${name}.tgz";
 
   # k3s applies each file on its own, in no set order, so a manifest's
-  # namespace goes first in its file. `@image@` names the fixture's pinned
-  # image, which k3s imports, so the manifest can't drift from the pin.
-  render =
+  # namespace goes first in its file.
+  withNamespace =
     index: manifest:
     pkgs.runCommand "openshell-test-${name}-${toString index}.yaml" { } ''
       {
-        ${lib.optionalString (namespace != null) ''
-          printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n---\n' ${lib.escapeShellArg namespace}
-        ''}
-        sed ${
-          lib.optionalString (containerImage != null) "-e 's|@image@|${containerImage.ref}|g'"
-        } -e "" ${manifest}
+        printf 'apiVersion: v1\nkind: Namespace\nmetadata:\n  name: %s\n---\n' ${lib.escapeShellArg namespace}
+        cat ${manifest}
       } > "$out"
-      if grep -q '@image@' "$out"; then
-        echo "openshell-test-${name}: a manifest names @image@, but the feature has no container image" >&2
-        exit 1
-      fi
     '';
   helmChart = pkgs.writeText "openshell-test-${name}-chart.yaml" (
     builtins.toJSON {
@@ -80,18 +70,15 @@ let
     else
       lib.imap0 (index: manifest: {
         path = "${manifestDir}/openshell-test-${name}-${toString index}.yaml";
-        src = "${render index manifest}";
+        src = if namespace == null then "${manifest}" else "${withNamespace index manifest}";
         mode = "0600";
       }) manifests;
 
-  # Gateway settings and chart values, as JSON (valid YAML; Helm rejects the
-  # %YAML directive pkgs.formats.yaml writes).
-  helmValues = lib.recursiveUpdate (kubernetes.values or { }) (
-    lib.optionalAttrs (gateway != { }) { gatewayConfig = helmGatewayConfig gateway; }
-  );
-  valuesFile = lib.optional (helmValues != { }) {
+  # JSON is valid YAML; Helm rejects the %YAML directive pkgs.formats.yaml
+  # writes.
+  valuesFile = lib.optional (values != { }) {
     path = "etc/openshell-test/helm-values.d/${name}.yaml";
-    src = "${pkgs.writeText "${name}-helm-values.yaml" (builtins.toJSON helmValues)}";
+    src = "${pkgs.writeText "${name}-helm-values.yaml" (builtins.toJSON values)}";
     mode = "0644";
   };
 
@@ -123,6 +110,7 @@ let
   # session.
   setupPath = "usr/local/libexec/openshell-test/k3s-setup-${name}";
   setupDone = "/var/lib/openshell-test/k3s-setup-${name}.done";
+  after = "tmachine-ready-k3s.service" + lib.optionalString (ready != [ ]) " ${readyUnit}";
   setupUnits = lib.optional (setup != null) (unit {
     name = "tmachine-k3s-${name}-setup.service";
     requiredBy = [ "tmachine-ready.target" ];
@@ -130,8 +118,8 @@ let
       [Unit]
       Description=Set up the ${name} fixture in k3s
       ConditionPathExists=!${setupDone}
-      Requires=tmachine-ready-k3s.service ${lib.optionalString (ready != [ ]) readyUnit}
-      After=tmachine-ready-k3s.service ${lib.optionalString (ready != [ ]) readyUnit}
+      Requires=${after}
+      After=${after}
       Before=tmachine-ready.target
 
       [Service]
@@ -145,25 +133,21 @@ let
     '';
   });
 in
-{
-  problems =
-    lib.optional (
-      manifests != [ ] && chart != null
-    ) "kubernetes has both manifests and a chart; give one"
-    ++ lib.optional (
-      namespace == null && (chart != null || ready != [ ])
-    ) "kubernetes.namespace is needed for a chart or ready workloads";
-  files =
-    workloadFiles
-    ++ valuesFile
-    ++ lib.optional (setup != null) {
-      path = setupPath;
-      src = "${setup}";
-      mode = "0755";
-    };
-  units = readyUnits ++ setupUnits;
-  images = map airgapImage (
-    lib.optional (containerImage != null && kubernetes != { }) containerImage
-    ++ kubernetes.images or [ ]
-  );
-}
+if manifests != [ ] && chart != null then
+  fail "k3s.kubernetes has both manifests and a chart; give one"
+else if namespace == null && (chart != null || ready != [ ]) then
+  fail "k3s.kubernetes.namespace is needed for a chart or ready workloads"
+else
+  {
+    inherit values;
+    files =
+      workloadFiles
+      ++ valuesFile
+      ++ lib.optional (setup != null) {
+        path = setupPath;
+        src = "${setup}";
+        mode = "0755";
+      };
+    units = readyUnits ++ setupUnits;
+    images = map airgapImage (kubernetes.images or [ ]);
+  }

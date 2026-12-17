@@ -49,7 +49,40 @@ rec {
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
-      applied = map (feature: applyFeature feature target) (lib.flatten features);
+      featureList = lib.flatten features;
+      applied = map (feature: applyFeature feature target) featureList;
+      # k3s implementations give OpenShell's chart values in their own files,
+      # and Helm keeps only the last value at a path (a list is replaced
+      # whole), so two features must not set the same path.
+      helmPaths =
+        let
+          leaves =
+            prefix: value:
+            if builtins.isAttrs value && !lib.isDerivation value then
+              lib.concatLists (lib.mapAttrsToList (key: v: leaves (prefix ++ [ key ]) v) value)
+            else
+              [ prefix ];
+        in
+        lib.concatLists (
+          lib.zipListsWith (
+            feature: a:
+            map (path: {
+              feature = feature.name;
+              inherit path;
+            }) (leaves [ ] (a.helmValues or { }))
+          ) featureList applied
+        );
+      helmConflicts = lib.concatMap (
+        a:
+        map (b: "${a.feature} and ${b.feature} both set Helm value ${lib.concatStringsSep "." a.path}") (
+          lib.filter (
+            b:
+            b.feature != a.feature
+            && b.feature > a.feature
+            && (lib.lists.hasPrefix a.path b.path || lib.lists.hasPrefix b.path a.path)
+          ) helmPaths
+        )
+      ) helmPaths;
       # One entry per path; the same path from two layers must be the same
       # file.
       imageList = lib.foldl' (
@@ -74,6 +107,7 @@ rec {
         vars = lib.foldl' (acc: hook: acc // hook.vars or { }) { } hooks;
       };
     in
+    assert lib.assertMsg (helmConflicts == [ ]) "environment ${name}: ${builtins.head helmConflicts}";
     {
       inherit name;
       disk = assemble.mkDisk {

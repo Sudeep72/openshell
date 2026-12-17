@@ -15,24 +15,6 @@ let
     zstd = true;
   };
 
-  # Gateway tables ({ openshell.gateway.otlp = { endpoint = ...; agent.enabled
-  # = true; }; }) as the chart's `gatewayConfig` takes them: one entry per
-  # TOML table, keyed by its dotted name ({ "openshell.gateway.otlp" = {
-  # endpoint = ...; }; "openshell.gateway.otlp.agent" = { enabled = true; }; }).
-  helmGatewayConfig =
-    let
-      go =
-        prefix: attrs:
-        let
-          tables = lib.filterAttrs (_: builtins.isAttrs) attrs;
-          keys = lib.filterAttrs (_: v: !builtins.isAttrs v) attrs;
-        in
-        lib.optionalAttrs (keys != { }) { ${prefix} = keys; }
-        // lib.concatMapAttrs (
-          key: value: go (if prefix == "" then key else "${prefix}.${key}") value
-        ) tables;
-    in
-    go "";
   # The k3s base's images, on its inputs disk; k3s imports them from
   # agent/images/ at startup.
   k3sImages = [
@@ -190,15 +172,13 @@ in
     k3sImages
     baseK3s
     airgapImage
-    helmGatewayConfig
     ;
-  # A feature's `kubernetes` block on a k3s base (apply-feature.nix).
+  # A k3s implementation's `kubernetes` block (apply-feature.nix).
   fixture = import ./k3s-fixture.nix {
     inherit
       pkgs
       unit
       airgapImage
-      helmGatewayConfig
       ;
   };
 }

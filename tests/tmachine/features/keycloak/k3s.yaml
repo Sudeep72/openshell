@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Keycloak in k3s, over HTTPS at its Service name with the feature's
-# build-time certificate. default.nix fills in @address@, a fixed ClusterIP
-# the node resolves the name to (k3s-setup.sh) without cluster DNS. Keycloak
-# listens on 443 itself so its URLs carry no port.
+# build-time certificate. default.nix fills in the image, the Service name
+# and its fixed ClusterIP, which the node resolves the name to (k3s-setup.sh)
+# without cluster DNS. Keycloak listens on 443 itself so its URLs carry no
+# port.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -31,7 +32,7 @@ spec:
           env:
             - { name: KEYCLOAK_ADMIN, value: admin }
             - { name: KEYCLOAK_ADMIN_PASSWORD, value: admin }
-            - { name: KC_HOSTNAME, value: keycloak.keycloak.svc.cluster.local }
+            - { name: KC_HOSTNAME, value: "@host@" }
             - { name: KC_HOSTNAME_STRICT_HTTPS, value: "true" }
             - { name: KC_HTTPS_PORT, value: "443" }
             - { name: KC_HTTPS_CERTIFICATE_FILE, value: /etc/keycloak-tls/tls.crt }

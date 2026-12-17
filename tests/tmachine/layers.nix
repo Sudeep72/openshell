@@ -221,14 +221,14 @@ in
     ;
   bootLayers = lib.mapAttrs (_: layer: [ layer ]) boot;
   inherit (podman) basePodmanRootful basePodmanRootless;
-  inherit (k3s) baseK3s k3sImages helmGatewayConfig;
+  inherit (k3s) baseK3s k3sImages;
   inherit (docker) baseDocker;
   applyFeature = import ./apply-feature.nix {
-    inherit pkgs mkLayer testEnvFile;
+    inherit pkgs mkLayer;
     fixtures = {
       docker = docker.dockerFixture;
       podman = podman.podmanFixture;
-      k3s = k3s.fixture;
     };
+    k3sFixture = k3s.fixture;
   };
 }

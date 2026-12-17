@@ -94,7 +94,7 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 | `run-in-vm.nix` | Runs a VM inside a Nix build and collects its output (base extraction, package-manager layers) |
 | `layers.nix` | File-layer primitives (`mkLayer`, `unit`, `gatewayOverrideFile`, `testEnvFile`, `homeDirs`, `containerFile`), inputs disks (`mkInputsDisk`), and the wiring of the files below |
 | `boot.nix` | Shared boot configuration combined with Ubuntu or Fedora settings, including `tmachine-ready.target` and the inputs disk mount |
-| `runtimes/` | One file per container runtime: its base layer (`baseDocker`, `basePodmanRootful`/`basePodmanRootless`, `baseK3s`), and Podman's Quadlet fixture helper and k3s's images; `k3s-fixture.nix` renders a feature's `kubernetes` block and gateway settings on k3s |
+| `runtimes/` | One file per container runtime: its base layer (`baseDocker`, `basePodmanRootful`/`basePodmanRootless`, `baseK3s`), and Podman's Quadlet fixture helper and k3s's images; `k3s-fixture.nix` renders a k3s implementation's `kubernetes` block |
 | `apply-feature.nix` | `applyFeature`: validates a feature's fields and turns it into layers and images for a base's runtime |
 | `features/` | Features, `<feature>.nix` or `<feature>/default.nix` with its config files and scripts beside it: each a declarative attrset built only with `tmachineLib`, saying nothing about which environments use it |
 | `lib.nix` | The library the flake exports as `lib.<system>.tmachine`: `mkEnvironment` (applies features to a base, merges their images and install hooks) and `mkTmachine` |
@@ -170,26 +170,43 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 
 A feature declares what it adds to an environment; the base's runtime decides how. It says nothing about which environments use it: whoever lists environments (core's `config.nix`, or another repository) picks the combinations.
 
-See the [OTLP feature](features/otlp/default.nix) for a complete fixture on Podman and k3s.
+Choose one of two forms. A **universal feature** works on every base, including plain Ubuntu and Fedora:
 
-The fields (`applyFeature` in `apply-feature.nix` rejects any other):
+```nix
+{
+  name = "timezone";
+  files = [ { path = "etc/timezone"; content = "UTC\n"; } ];
+}
+```
+
+A **runtime-specific feature** provides a complete implementation for each supported runtime (`docker`, `podman`, or `k3s`). Share identical implementations with a Nix binding, as in [Keycloak](features/keycloak/default.nix):
+
+```nix
+let
+  local = { driverSettings.allow_driver_config = true; };
+in
+{
+  name = "allow-driver-config";
+  docker = local;
+  podman = local;
+}
+```
+
+tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a fixture with Podman and k3s implementations.
+
+Implementation fields go beside `name` for universal features or inside the selected runtime for runtime-specific features. `container` and `driverSettings` are only valid inside `docker` and `podman`, and `kubernetes` only inside `k3s`.
 
 | Field | What it adds |
 |---|---|
-| `name` | Names the feature's layer, its image archive and its driver settings file |
 | `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer, on any runtime (`mkLayer`'s fields; `extraBuild` generates files at build time) |
 | `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk |
 | `container` | `{ name; image; ready; ports; env; volumes; args; }`: a Podman Quadlet container (rootful or rootless) or a Docker unit running `docker run`. `image` comes from `tmachineLib.image` and goes on the inputs disk; `ready` is a host command that succeeds once it's usable, which `tmachine-ready.target` waits for |
 | `driverSettings` | Gateway settings for the environment's compute driver, written under `[openshell.drivers.<docker\|podman>]` |
-| `kubernetes` | The fixture on k3s: `{ namespace; manifests \| chart; ready; setup; images; values; }`. `manifests` go in k3s's auto-apply directory, after a Namespace object for `namespace` if given; `@image@` in them names the `container` image. `chart = { src; values; }` instead installs an upstream chart through k3s's Helm controller. `ready` lists workloads (`deployment/x`) whose rollout `tmachine-ready.target` waits for; `setup` is a script run once per disk after them, which may write `env.d` files for values only known at runtime. The container's image, and any in `images`, go in the inputs disk's `k3s-airgap-images/`, which k3s imports. `values` are Helm values for OpenShell's chart (trust bundles, ConfigMap names) |
-| `gateway` | Gateway settings as nested attrsets of `gateway.toml` tables (`gateway.openshell.gateway.otlp.endpoint = ...`): a drop-in in `gateway-overrides.d` on Docker and Podman, and the chart's `gatewayConfig` in `helm-values.d/<name>.yaml` (with `kubernetes.values`) on k3s. The k3s installer applies `helm-values.d` before its own values. Helm replaces lists, so two features in one environment must not set the same list value (`server.extraEnv`, for example) |
-| `testEnv` | `{ NAME = "value"; }` published to tests (`env.d/<name>.env`) |
-| `runtime` | `{ docker \| podman \| k3s = { <fields>; }; }`: fields for one runtime, merged over the others (lists appended, attrsets merged, the runtime's values win), for what differs between runtimes: addresses, files only one engine uses |
-| `runtimes` | The runtimes it runs on; elsewhere the environment fails, naming the feature and the runtime. `container` and `driverSettings` already need Docker or Podman, and a `container` needs a `kubernetes` block to run on k3s |
+| `kubernetes` | `{ namespace; manifests \| chart; ready; setup; images; values; }`, in `k3s` only. `manifests` go in k3s's auto-apply directory, after a Namespace object for `namespace` if given; fill in values such as the image with `builtins.replaceStrings` (see Keycloak). `chart = { src; values; }` instead installs an upstream chart through k3s's Helm controller. `ready` lists workloads (`deployment/x`) whose rollout `tmachine-ready.target` waits for; `setup` is a script run once per disk after them (`kubectl` works), which may write `env.d` files. `images` go in the inputs disk's `k3s-airgap-images/`, which k3s imports. `values` are Helm values for OpenShell's chart, including gateway settings as `gatewayConfig` (`"openshell.gateway.otlp".endpoint = ...`), in `helm-values.d/<name>.yaml`, which the k3s installer applies before its own values. Helm keeps only the last value at a path, so an environment fails to evaluate when two features set the same path |
 | `install` | `{ playbooks; inputs; vars; }`, run at install time, for things built from the commit under test (`middleware-http-hooks`) |
 
 1. Add `tests/tmachine/features/<feature>.nix`, or `features/<feature>/default.nix` with its config files and scripts beside it (read them with `builtins.readFile ./<file>`). It's a function of `{ pkgs, tmachineLib, muslTarget, ... }` returning the attrset (or a list of them, as `oidc` adds `keycloak`).
-   - Spec helpers for `files` and `units`: `unit { ... }` (systemd units; add `requiredBy = [ "tmachine-ready.target" ]` and make the unit active only once usable), `homeDirs`, `containerFile` (an SELinux label containers can read).
+   - Spec helpers for `files` and `units`: `testEnvFile "<name>" { ... }` (publishes `OPENSHELL_TEST_*` variables to tests), `gatewayOverrideFile "<name>" ''<toml>''` (gateway settings that aren't driver settings), `unit { ... }` (systemd units; add `requiredBy = [ "tmachine-ready.target" ]` and make the unit active only once usable), `homeDirs`, `containerFile` (an SELinux label containers can read).
    - Use only `tmachineLib`, so the feature works from another repository as is. Run `git add` on new files so Nix flakes can see them.
 2. List the environments that use it: in core, add the feature and its bases to `featureBases` in `config.nix`, which builds `<base>-<feature>`; reference that in `tests/suites/ci-matrix.yaml`.
 

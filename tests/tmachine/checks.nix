@@ -52,206 +52,32 @@ in
           rootless = false;
         };
       };
-      # The problems applying a feature (or a list of them) reports; with
-      # none, its layers and images are forced too.
-      problemsOf =
+      # Applies a feature (or a list of them) and forces its layers.
+      applies =
         feature: target:
-        let
-          applied = map (f: layers.applyFeature f target) (lib.flatten [ feature ]);
-          problems = lib.concatMap (a: a.problems) applied;
-        in
-        if problems != [ ] then
-          problems
-        else
-          builtins.deepSeq (map (a: [
-            (map (d: d.drvPath) a.layers)
-            (map (i: toString i.src) a.images)
-          ]) applied) [ ];
-      fixtureImage = features.keycloak.container.image;
-      # Each case: a feature, a runtime, and `null` if it runs there or a
-      # substring of the first problem it must report.
-      cases = [
-        [
-          features.keycloak
-          "docker"
-          null
-        ]
-        [
-          features.keycloak
-          "podman"
-          null
-        ]
-        [
-          features.keycloak
-          "k3s"
-          null
-        ]
-        [
-          features.otlp
-          "podman"
-          null
-        ]
-        [
-          features.otlp
-          "k3s"
-          null
-        ]
-        [
-          features.otlp
-          "docker"
-          "runs on podman or k3s"
-        ]
-        [
-          features.ipv6
-          "k3s"
-          null
-        ]
-        [
-          features.ipv6
-          "podman"
-          "runs on k3s"
-        ]
-        [
-          features.additional-ca
-          "none"
-          null
-        ]
-        [
-          features.additional-ca
-          "k3s"
-          null
-        ]
-        [
-          features.oidc
-          "docker"
-          null
-        ]
-        [
-          features.oidc
-          "k3s"
-          null
-        ]
-        [
-          features.oidc
-          "podman"
-          "runs on docker or k3s"
-        ]
-        [
-          features.podman-userns.auto
-          "podman"
-          null
-        ]
-        [
-          features.podman-userns.auto
-          "docker"
-          "runs on podman"
-        ]
-        [
-          features.cdi
-          "none"
-          "not a base without a container runtime"
-        ]
-        [
-          features.cdi
-          "k3s"
-          "driverSettings are for Docker and Podman"
-        ]
-        [
-          features.driver-config
-          "podman"
-          null
-        ]
-        [
+        (builtins.tryEval (
+          builtins.deepSeq (map (f: map (d: d.drvPath) (layers.applyFeature f target).layers) (
+            lib.flatten [ feature ]
+          )) true
+        )).success;
+      expect =
+        feature: runtime: supported:
+        lib.assertMsg (
+          applies feature targets.${runtime} == supported
+        ) "tmachine-layers: expected ${runtime} ${if supported then "to run" else "to reject"} the layer";
+      # Distinct hooks and images must come from exactly one implementation.
+      split = {
+        name = "split";
+        docker.install.vars.mode = "local";
+        k3s.images = [
           {
-            name = "typo";
-            contianer = { };
+            path = "cluster";
+            src = ./checks.nix;
           }
-          "docker"
-          "unknown field contianer"
-        ]
-        [
-          {
-            name = "typo";
-            runtime.dokcer = { };
-          }
-          "docker"
-          "unknown runtime dokcer"
-        ]
-        [
-          {
-            name = "container-only";
-            container = {
-              name = "c";
-              image = fixtureImage;
-              ready = "true";
-            };
-          }
-          "k3s"
-          "no kubernetes block"
-        ]
-        [
-          {
-            name = "typo";
-            kubernetes.manfests = [ ];
-          }
-          "k3s"
-          "unknown kubernetes field manfests"
-        ]
-        [
-          {
-            name = "both";
-            kubernetes = {
-              namespace = "x";
-              manifests = [ (pkgs.writeText "m.yaml" "") ];
-              chart.src = pkgs.writeText "c.tgz" "";
-            };
-          }
-          "k3s"
-          "both manifests and a chart"
-        ]
-        [
-          {
-            name = "no-namespace";
-            kubernetes.ready = [ "deployment/x" ];
-          }
-          "k3s"
-          "namespace is needed"
-        ]
-        [
-          {
-            name = "chart";
-            kubernetes = {
-              namespace = "x";
-              chart = {
-                src = pkgs.writeText "c.tgz" "";
-                values.replicas = 1;
-              };
-              ready = [ "deployment/x" ];
-              setup = pkgs.writeText "setup.sh" "";
-              values.server.extraEnv = [ ];
-            };
-            gateway.openshell.gateway.otlp.endpoint = "http://x";
-          }
-          "k3s"
-          null
-        ]
-      ];
-      failures = lib.concatMap (
-        case:
-        let
-          feature = builtins.elemAt case 0;
-          runtime = builtins.elemAt case 1;
-          expected = builtins.elemAt case 2;
-          problems = problemsOf feature targets.${runtime};
-          names = lib.concatMapStringsSep "+" (f: f.name) (lib.flatten [ feature ]);
-        in
-        if expected == null then
-          lib.optional (problems != [ ]) "${names} on ${runtime}: ${builtins.head problems}"
-        else
-          lib.optional (
-            problems == [ ] || !lib.hasInfix expected (builtins.head problems)
-          ) "${names} on ${runtime}: expected \"${expected}\", got ${builtins.toJSON problems}"
-      ) cases;
+        ];
+      };
+      local = layers.applyFeature split targets.docker;
+      cluster = layers.applyFeature split targets.k3s;
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -267,6 +93,14 @@ in
         features = [
           features.otlp
           features.oidc
+        ];
+      };
+      k3sConflict = library.mkEnvironment {
+        name = "k3s-conflict";
+        base = bases.ubuntu-k3s;
+        features = [
+          features.keycloak
+          features.additional-ca
         ];
       };
       duplicateImage =
@@ -290,24 +124,87 @@ in
     in
     assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
     assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
-    assert lib.assertMsg (failures == [ ]) "tmachine-layers:\n${lib.concatStringsSep "\n" failures}";
-    # k3s imports the container image of a fixture that runs there.
-    assert lib.assertMsg (
-      map (image: image.path) (layers.applyFeature features.keycloak targets.k3s).images == [
-        "k3s-airgap-images/${fixtureImage.name}.zst"
-      ]
-    ) "tmachine-layers: keycloak's image isn't staged for k3s";
-    assert lib.assertMsg (
-      layers.helmGatewayConfig {
-        openshell.gateway.otlp = {
-          endpoint = "e";
-          agent.enabled = true;
+    assert local.install.vars.mode == "local" && local.images == [ ];
+    assert cluster.install == null && cluster.images == split.k3s.images;
+    assert expect split "none" false;
+    assert expect (split // { files = [ ]; }) "docker" false;
+    assert expect (split // { podman.fiels = [ ]; }) "docker" false;
+    assert expect (consumerFile // { runtimes = [ "docker" ]; }) "docker" false;
+    assert expect (consumerFile // { driverSettings = { }; }) "docker" false;
+    assert expect {
+      name = "wrong-engine";
+      k3s.container = { };
+    } "k3s" false;
+    assert expect features.keycloak "docker" true;
+    assert expect features.keycloak "podman" true;
+    assert expect features.keycloak "k3s" true;
+    assert expect features.otlp "podman" true;
+    assert expect features.otlp "docker" false;
+    assert expect features.otlp "k3s" true;
+    assert expect features.ipv6 "k3s" true;
+    assert expect features.ipv6 "podman" false;
+    # A universal feature runs on a plain base.
+    assert expect consumerFile "none" true;
+    assert expect features.additional-ca "none" false;
+    assert expect features.additional-ca "k3s" true;
+    assert expect features.oidc "docker" true;
+    assert expect features.oidc "podman" false;
+    assert expect features.oidc "k3s" true;
+    assert expect features.podman-userns.auto "podman" true;
+    assert expect features.podman-userns.auto "docker" false;
+    assert expect features.cdi "none" false;
+    assert expect features.cdi "k3s" false;
+    assert expect features.driver-config "podman" true;
+    assert expect {
+      name = "typo";
+      contianer = { };
+    } "docker" false;
+    # k3s implementations: kubernetes fields are checked, and only k3s
+    # takes them; a chart with a setup script evaluates.
+    assert expect {
+      name = "typo";
+      k3s.kubernetes.manfests = [ ];
+    } "k3s" false;
+    assert expect {
+      name = "wrong-runtime";
+      docker.kubernetes = { };
+    } "docker" false;
+    assert expect {
+      name = "both";
+      k3s.kubernetes = {
+        namespace = "x";
+        manifests = [ (pkgs.writeText "m.yaml" "") ];
+        chart.src = pkgs.writeText "c.tgz" "";
+      };
+    } "k3s" false;
+    assert expect {
+      name = "no-namespace";
+      k3s.kubernetes.ready = [ "deployment/x" ];
+    } "k3s" false;
+    assert expect {
+      name = "chart";
+      k3s.kubernetes = {
+        namespace = "x";
+        chart = {
+          src = pkgs.writeText "c.tgz" "";
+          values.replicas = 1;
         };
-      } == {
-        "openshell.gateway.otlp".endpoint = "e";
-        "openshell.gateway.otlp.agent".enabled = true;
-      }
-    ) "tmachine-layers: gateway tables don't render as the chart's gatewayConfig";
+        ready = [ "deployment/x" ];
+        setup = pkgs.writeText "setup.sh" "";
+        values.gatewayConfig."openshell.gateway.otlp".endpoint = "http://x";
+      };
+    } "k3s" true;
+    # k3s imports a k3s implementation's images.
+    assert lib.assertMsg (
+      map (image: image.path) (layers.applyFeature features.otlp targets.k3s).images == [
+        "k3s-airgap-images/${(builtins.head features.otlp.k3s.kubernetes.images).name}.zst"
+      ]
+    ) "tmachine-layers: otlp's image isn't staged for k3s";
+    # Two features setting the same chart value fail instead of one silently
+    # winning: keycloak and additional-ca each set the gateway's trust.
+    assert lib.assertMsg (
+      !(builtins.tryEval k3sConflict.disk.drvPath).success
+    ) "tmachine-layers: keycloak and additional-ca on k3s should conflict";
     pkgs.writeText "tmachine-layers-check" ''
       consumer environment: ${builtins.unsafeDiscardStringContext consumer.disk.drvPath}
       k3s consumer environment: ${builtins.unsafeDiscardStringContext k3sConsumer.disk.drvPath}
