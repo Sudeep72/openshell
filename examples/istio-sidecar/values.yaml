@@ -1,10 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
-server:
-  disableTls: false
-  auth:
-    allowUnauthenticatedUsers: false
-  tls:
-    enableMtls: true
 gatewayConfig:
   openshell.drivers.kubernetes:
     image_pull_policy: if_not_present

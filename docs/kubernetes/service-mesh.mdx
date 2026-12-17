@@ -145,8 +145,9 @@ TLS itself remains client-first; the TCP and TLS roles are reversed here.
 
 Run from the matching source checkout. Select a gateway/runtime image tag that
 contains the option and is available to the cluster's nodes. Keep the values
-files from your base installation. Apply them first, the sidecar example next,
-and your current TLS and authentication overrides last.
+files from your base installation. Apply them first and the mesh-only sidecar
+example second. The example does not configure gateway access or change its
+authentication and TLS settings.
 
 For an existing release, export its saved values to a new private file. This
 captures settings supplied with Helm `--set` flags without overwriting your
@@ -167,38 +168,6 @@ the exported values and incorporate any intended local changes. For a new
 release, set `OPENSHELL_BASE_VALUES` to your reviewed base Kubernetes values file
 instead of exporting a release.
 
-Prepare a separate file containing only your current authentication and TLS
-overrides, then set its path:
-
-```shell
-export OPENSHELL_AUTH_VALUES=/path/to/auth-tls-values.yaml
-```
-
-Copy the actual `server.auth`, `server.tls`, and `server.disableTls` settings from
-your saved values or base configuration, along with any gateway authentication
-settings such as `gatewayConfig."openshell.gateway.oidc"`. Preserve explicit empty
-strings and Secret references. For example, an OIDC installation that disables
-client-CA verification would include:
-
-```yaml
-server:
-  disableTls: false
-  auth:
-    allowUnauthenticatedUsers: false
-  tls:
-    enableMtls: true
-    clientCaSecretName: ""
-gatewayConfig:
-  openshell.gateway.oidc:
-    issuer: https://your-idp.example.com/realms/openshell
-    audience: openshell-cli
-```
-
-Use your installation's issuer, audience, TLS mode, and additional TLS/Secret
-settings. Do not copy the entire saved release into this final overlay: image,
-pull-policy, and driver settings belong in the base layer so the sidecar example
-can override them.
-
 Review image pins in every imported values file before upgrading. A digest wins
 over a component tag, and a component tag wins over `global.image.tag`:
 
@@ -211,8 +180,8 @@ over a component tag, and a component tag wins over `global.image.tag`:
 | `gatewayConfig.openshell.drivers.kubernetes.sandbox_runtime_image` | Remove the explicit field so the chart derives it, or update its full image reference to the matching build |
 
 Preserve registry and repository overrides when aligning versions; do not replace
-a private mirror with Quay unintentionally. Keep image overrides out of the final
-authentication/TLS file. Then install or upgrade with the reviewed files:
+a private mirror with Quay unintentionally. Then install or upgrade with the
+reviewed base values and mesh overlay:
 
 ```shell
 ISTIOD_IP=$(kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n istio-system \
@@ -224,24 +193,21 @@ helm --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" upgrade --install openshell \
   deploy/helm/openshell -n openshell \
   -f "$OPENSHELL_BASE_VALUES" \
   -f examples/istio-sidecar/values.yaml \
-  -f "$OPENSHELL_AUTH_VALUES" \
   --set-string "global.image.tag=$OPENSHELL_IMAGE_TAG" \
   --set-string 'gatewayConfig.openshell\.drivers\.kubernetes.trusted_sidecar.host_aliases.istiod\.istio-system\.svc='"$ISTIOD_IP" \
   --wait
 ```
 
 The shared tag applies to all three OpenShell components when their individual
-pins and explicit driver image references are absent. Import source-built images into the cluster or supply private-registry overrides in an
-additional values file. Helm gives later values files precedence: the final file
-must preserve your OIDC issuer and audience, client-CA settings, authentication
-mode, and any other TLS overrides. Use separate base and authentication/TLS
-files, even when the original installation kept all settings in one file. Keep
-Secret references in these files rather than inline credentials.
+pins and explicit driver image references are absent. Import source-built images
+into the cluster or supply private-registry overrides in an additional values
+file. Keep your existing deployment settings in the base file; do not upgrade an
+existing release with only the mesh example values.
 
-A port-forward changes how you reach the gateway; it does not bypass user
-authentication. Preserve the same authentication settings for local verification
-and use a CLI profile authenticated for that issuer and audience. Do not upgrade
-an existing release with only the sidecar example values.
+Gateway access is a prerequisite. Complete [Access Control](/kubernetes/access-control)
+and the [TLS client bundle setup](/kubernetes/setup#install-the-tls-client-bundle)
+for your gateway endpoint, then use that working CLI profile for verification.
+This guide does not require a particular user authentication method.
 
 Inspect a generated workload and supervisor Pod. Confirm sidecar injection,
 proxy-only token mounts, and the expected image and numeric identities. When
@@ -266,25 +232,40 @@ kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
   port-forward service/openshell 28091:8080
 ```
 
-### Verify an authenticated release with the CLI
+### Verify with the CLI
 
-Use your existing authenticated CLI gateway profile, including OIDC profiles.
-If you use the port-forward above, register its `https://localhost:28091` endpoint
-with the same issuer and audience as your release; see
-[OIDC user authentication](/kubernetes/access-control#oidc-user-authentication).
-Preserve the release's authentication and TLS settings.
+Use the working gateway profile from your base installation. If you change the
+endpoint, complete the linked gateway-access and CA-trust setup for that endpoint
+before continuing. Check the selected profile with `openshell status`.
 
 The CLI smoke check uses an explicit Python image and a verification-only policy;
 it does not change the installation's default workload image:
 
 ```shell
-export OPENSHELL_GATEWAY=your-authenticated-profile
+export OPENSHELL_GATEWAY=your-existing-profile
+(
+set -eu
 openshell --gateway "$OPENSHELL_GATEWAY" status
-openshell --gateway "$OPENSHELL_GATEWAY" sandbox create --name mesh-check \
+smoke_dir=$(mktemp -d "${TMPDIR:-/tmp}/mesh-XXXXXXXX")
+sandbox_name=$(basename "$smoke_dir" | tr '[:upper:]' '[:lower:]')
+if ! openshell --gateway "$OPENSHELL_GATEWAY" sandbox create --name "$sandbox_name" \
   --from python:3.12-alpine \
   --policy examples/istio-sidecar/verification-policy.yaml \
-  --detach -- python3 -c 'import time; time.sleep(3600)'
-openshell --gateway "$OPENSHELL_GATEWAY" sandbox exec mesh-check -- python3 -c '
+  --detach -- python3 -c 'import time; time.sleep(3600)'; then
+  rmdir "$smoke_dir"
+  exit 1
+fi
+cleanup() {
+  result=$?
+  trap - EXIT
+  openshell --gateway "$OPENSHELL_GATEWAY" sandbox delete "$sandbox_name" || {
+    if [ "$result" -eq 0 ]; then result=1; fi
+  }
+  rmdir "$smoke_dir"
+  exit "$result"
+}
+trap cleanup EXIT
+openshell --gateway "$OPENSHELL_GATEWAY" sandbox exec "$sandbox_name" -- python3 -c '
 import errno, socket, urllib.request
 with urllib.request.urlopen("http://upstream.openshell.svc.cluster.local:8080/supervised", timeout=5) as response:
     assert response.status == 200
@@ -297,62 +278,24 @@ else:
     raise AssertionError("direct external connection bypassed the supervisor")
 print("SUPERVISED_HTTP_OK; DIRECT_EXTERNAL_DENIED")
 '
-openshell --gateway "$OPENSHELL_GATEWAY" sandbox delete mesh-check
+)
 ```
 
 Confirm the workload and supervisor have injected proxies and private token
-mounts as described above. This smoke check verifies authenticated CLI access,
-allowed HTTP, and denied direct external access. Use the suite below for the
-full proxy-bypass and restart checks.
+mounts as described above. This smoke check verifies allowed HTTP and denied
+direct external access. Cleanup runs only after this example successfully creates
+its sandbox and preserves the probe result.
 
-### Run the full suite on a disposable gateway
+### Additional verification
 
-Testkit supports plaintext and mTLS profiles; it rejects registered OIDC profiles
-before connecting. Prepare a separate disposable cluster/gateway from the base
-Kubernetes setup for this suite. Use mTLS transport with a test-only configuration
-that permits unauthenticated user RPCs:
+The source checkout includes an opt-in testkit suite for the broader checks
+below. See the [example README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
+for its prerequisites and runner. Use an already compatible test environment;
+do not change the installation's access controls to run it. The suite is manual
+and is not provisioned or executed by the standard CI matrix.
 
-```yaml
-server:
-  disableTls: false
-  auth:
-    allowUnauthenticatedUsers: true
-  tls:
-    enableMtls: true
-    clientCaSecretName: openshell-server-client-ca
-```
-
-Keep the OIDC issuer configuration absent from that test release. Do not reuse
-the OIDC release's values or change its authentication for this test. Restrict
-the disposable gateway listener to the test operator and keep client certificates
-private; the test configuration allows user RPCs without an OIDC token behind
-the mTLS transport. Apply the sidecar configuration and verification fixtures to
-that test cluster as described above.
-
-Register a separate `sidecar-lab` CLI profile for the disposable gateway with
-`mtls` authentication and its client TLS bundle using the base setup's
-[client bundle instructions](/kubernetes/setup#install-the-tls-client-bundle).
-Use namespace `openshell` for certificate extraction and the test gateway's
-forwarded endpoint `https://localhost:28091`.
-
-Run the opt-in testkit suite with that profile reachable:
-
-```shell
-export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
-export OPENSHELL_GATEWAY=sidecar-lab
-export OPENSHELL_GATEWAY_ENDPOINT=https://localhost:28091
-export OPENSHELL_TEST_DISPOSABLE_GATEWAY=1
-bash examples/istio-sidecar/run-test.sh
-```
-
-The runner uses your configured CLI profile and optional `XDG_CONFIG_HOME` and
-`OPENSHELL_BIN`. It requires an existing CLI binary. It discovers the Istiod and
-client Pod addresses and invokes the Rust testkit suite; it does not install
-Istio or the gateway. This suite is not provisioned or executed by the standard
-CI matrix.
-
-The test creates one sandbox, repeats checks after stop/start replaces the
-workload Pod, and removes the sandbox. The Helm release and verification Pods
+The suite creates one sandbox, repeats checks after stop/start replaces its
+workload Pod, and removes that sandbox. The Helm release and verification Pods
 remain for inspection.
 
 | Check | Expected result |
@@ -374,7 +317,7 @@ kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" delete \
 ## Roll back the sidecar configuration
 
 1. Stop the sidecar-enabled sandboxes and preserve any workload data you need.
-2. Upgrade the gateway using reviewed base and authentication/TLS values without
+2. Upgrade the gateway using your reviewed base deployment values without
    `trusted_sidecar`. Remove the mesh injection metadata and Istiod hostname
    aliases from any reusable templates you manage.
 3. Recreate affected sandboxes from the unmeshed templates. Restarting existing

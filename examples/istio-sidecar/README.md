@@ -34,9 +34,25 @@ architecture matching your cluster: use `DOCKER_PLATFORM=linux/amd64` for AMD64
 nodes. `DOCKER_PLATFORM` selects both staged binaries and the container platform;
 `PREBUILT_ARCH` alone does not select the Docker build platform.
 
-For an OIDC-authenticated release, use the guide's CLI verification commands.
-The testkit runner requires a separate disposable gateway with the transport and
-user authentication described in the guide; it cannot use an OIDC profile.
+Use the guide's CLI verification commands with a working gateway profile from
+your base installation. Gateway access configuration is covered by the existing
+Kubernetes setup and access-control guides, not this mesh overlay.
+
+For contributor regression testing, the opt-in runner requires a prepared,
+disposable gateway supported by [testkit](../../tests/testkit/README.md).
+Testkit currently supports plaintext and mTLS profiles and rejects OIDC profiles;
+this is a test-harness limitation, not a mesh requirement. Leave the installation's
+access controls unchanged and use CLI verification when its profile is unsupported.
+
+With a compatible environment and the verification fixtures already installed:
+
+```shell
+export OPENSHELL_TEST_KUBECONFIG=/path/to/disposable-kubeconfig
+export OPENSHELL_GATEWAY=your-existing-test-profile
+export OPENSHELL_GATEWAY_ENDPOINT=https://your-test-gateway.example.com
+export OPENSHELL_TEST_DISPOSABLE_GATEWAY=1
+bash examples/istio-sidecar/run-test.sh
+```
 
 The test uses one real sandbox and repeats its checks after stop/start. It removes
 its sandbox; the Helm release and the receiver/client Pods remain for inspection.
