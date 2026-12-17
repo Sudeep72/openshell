@@ -144,6 +144,14 @@ let
   # Fedora must boot with SELinux enforcing and nothing denied: the machine
   # isn't ready otherwise, so a labelling regression fails every Fedora run.
   fedora = {
+    # tmachine forwards SSH over TCP. The generated vsock listener also
+    # runs systemd-ssh-issue, which triggers an AVC writing to journald.
+    symlinks = [
+      {
+        path = "etc/systemd/system/sshd-vsock.socket";
+        target = "/dev/null";
+      }
+    ];
     files = [
       {
         path = "usr/local/libexec/openshell-test/selinux-check.sh";
