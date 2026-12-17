@@ -15,7 +15,6 @@ pub struct ConfigStateChangeBuilder<'a> {
     state_id: Option<StateId>,
     state_label: Option<String>,
     security_level: Option<SecurityLevelId>,
-    prev_security_level: Option<SecurityLevelId>,
 }
 
 impl<'a> ConfigStateChangeBuilder<'a> {
@@ -27,7 +26,6 @@ impl<'a> ConfigStateChangeBuilder<'a> {
             state_id: None,
             state_label: None,
             security_level: None,
-            prev_security_level: None,
         }
     }
 
@@ -42,11 +40,6 @@ impl<'a> ConfigStateChangeBuilder<'a> {
     #[must_use]
     pub fn security_level(mut self, id: SecurityLevelId) -> Self {
         self.security_level = Some(id);
-        self
-    }
-    #[must_use]
-    pub fn prev_security_level(mut self, id: SecurityLevelId) -> Self {
-        self.prev_security_level = Some(id);
         self
     }
 
@@ -66,7 +59,7 @@ impl<'a> ConfigStateChangeBuilder<'a> {
             state: self.state_id,
             state_custom_label: self.state_label,
             security_level: self.security_level,
-            prev_security_level: self.prev_security_level,
+            prev_security_level: None,
         })
     }
 }
@@ -85,7 +78,6 @@ mod tests {
         let event = ConfigStateChangeBuilder::new(&ctx)
             .state(StateId::Enabled, "loaded")
             .security_level(SecurityLevelId::Secure)
-            .prev_security_level(SecurityLevelId::Unknown)
             .severity(SeverityId::Informational)
             .status(StatusId::Success)
             .unmapped("policy_version", serde_json::json!("v3"))

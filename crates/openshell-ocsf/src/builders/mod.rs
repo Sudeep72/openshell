@@ -446,16 +446,9 @@ pub(crate) fn sample_events(ctx: &EventContext) -> Vec<(&'static str, crate::Ocs
                 .severity(SeverityId::High)
                 .is_alert(true)
                 .confidence(crate::ConfidenceId::High)
-                .risk_level(crate::RiskLevelId::High)
                 .finding_info(FindingInfo::new("finding-1", "Nonce replay"))
                 .evidence_pairs(&[("nonce", "0xdeadbeef"), ("peer", "10.0.0.5")])
                 .remediation("Rotate the sandbox SSH keys.")
-                .attack(crate::Attack::mitre(
-                    "T1550",
-                    "Use Alternate Authentication Material",
-                    "TA0008",
-                    "Lateral Movement",
-                ))
                 .message("Nonce replay detected")
                 .build(),
         ),

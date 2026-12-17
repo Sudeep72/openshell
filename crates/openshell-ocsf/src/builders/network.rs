@@ -22,8 +22,6 @@ pub struct NetworkActivityBuilder<'a, EndpointState = MissingNetworkEndpoint> {
     actor: Option<Actor>,
     firewall_rule: Option<FirewallRule>,
     connection_info: Option<ConnectionInfo>,
-    observation_point_id: Option<u8>,
-    log_source: Option<String>,
     endpoint_state: std::marker::PhantomData<EndpointState>,
 }
 
@@ -58,8 +56,6 @@ impl<'a> NetworkActivityBuilder<'a, MissingNetworkEndpoint> {
             actor: None,
             firewall_rule: None,
             connection_info: None,
-            observation_point_id: None,
-            log_source: None,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -113,8 +109,6 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
-            observation_point_id: self.observation_point_id,
-            log_source: self.log_source,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -135,8 +129,6 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
             actor: self.actor,
             firewall_rule: self.firewall_rule,
             connection_info: self.connection_info,
-            observation_point_id: self.observation_point_id,
-            log_source: self.log_source,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -149,16 +141,6 @@ impl<'a, EndpointState> NetworkActivityBuilder<'a, EndpointState> {
     #[must_use]
     pub fn connection_info(mut self, info: ConnectionInfo) -> Self {
         self.connection_info = Some(info);
-        self
-    }
-    #[must_use]
-    pub fn observation_point(mut self, id: u8) -> Self {
-        self.observation_point_id = Some(id);
-        self
-    }
-    #[must_use]
-    pub fn log_source(mut self, source: impl Into<String>) -> Self {
-        self.log_source = Some(source.into());
         self
     }
 
@@ -211,12 +193,9 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
         let activity_name = self
             .activity_name
             .unwrap_or_else(|| self.activity.network_label().to_string());
-        let mut metadata =
+        let metadata =
             self.ctx
                 .metadata(&["security_control", "network_proxy", "container", "host"]);
-        if let Some(source) = self.log_source {
-            metadata.log_source = Some(source);
-        }
 
         let base = self.ctx.base_event(
             EventClass::NetworkActivity,
@@ -238,7 +217,7 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             connection_info: self.connection_info,
             action: self.action,
             disposition: self.disposition,
-            observation_point_id: self.observation_point_id,
+            observation_point_id: None,
             is_src_dst_assignment_known: Some(true),
         })
     }
@@ -263,7 +242,6 @@ mod tests {
             .dst_endpoint(Endpoint::from_domain("api.example.com", 443))
             .actor_process(Process::new("python3", 42).with_cmd_line("python3 /app/main.py"))
             .firewall_rule("default-egress", "mechanistic")
-            .observation_point(2)
             .message("CONNECT api.example.com:443 allowed")
             .build();
 

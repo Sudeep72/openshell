@@ -4,7 +4,7 @@
 //! Builder for SSH Activity [4007] events.
 
 use crate::builders::{CommonFields, ContextRef};
-use crate::enums::{ActionId, ActivityId, AuthTypeId, DispositionId};
+use crate::enums::{ActionId, ActivityId, DispositionId};
 use crate::events::EventClass;
 use crate::events::{OcsfEvent, SshActivityEvent};
 use crate::objects::{Actor, Endpoint};
@@ -19,9 +19,6 @@ pub struct SshActivityBuilder<'a, EndpointState = MissingSshEndpoint> {
     src_endpoint: Option<Endpoint>,
     dst_endpoint: Option<Endpoint>,
     actor: Option<Actor>,
-    auth_type_id: Option<AuthTypeId>,
-    auth_type_label: Option<String>,
-    protocol_ver: Option<String>,
     endpoint_state: std::marker::PhantomData<EndpointState>,
 }
 
@@ -53,9 +50,6 @@ impl<'a> SshActivityBuilder<'a, MissingSshEndpoint> {
             src_endpoint: None,
             dst_endpoint: None,
             actor: None,
-            auth_type_id: None,
-            auth_type_label: None,
-            protocol_ver: None,
             endpoint_state: std::marker::PhantomData,
         }
     }
@@ -90,25 +84,8 @@ impl<'a, EndpointState> SshActivityBuilder<'a, EndpointState> {
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
-            auth_type_id: self.auth_type_id,
-            auth_type_label: self.auth_type_label,
-            protocol_ver: self.protocol_ver,
             endpoint_state: std::marker::PhantomData,
         }
-    }
-
-    /// Set auth type with a custom label (e.g., "NSSH1").
-    #[must_use]
-    pub fn auth_type(mut self, id: AuthTypeId, label: &str) -> Self {
-        self.auth_type_id = Some(id);
-        self.auth_type_label = Some(label.to_string());
-        self
-    }
-
-    #[must_use]
-    pub fn protocol_ver(mut self, ver: &str) -> Self {
-        self.protocol_ver = Some(ver.to_string());
-        self
     }
 
     /// Set the acting process.
@@ -141,9 +118,9 @@ impl SshActivityBuilder<'_, HasSshEndpoint> {
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
-            auth_type: self.auth_type_id,
-            auth_type_custom_label: self.auth_type_label,
-            protocol_ver: self.protocol_ver,
+            auth_type: None,
+            auth_type_custom_label: None,
+            protocol_ver: None,
             action: self.action,
             disposition: self.disposition,
         })
@@ -165,14 +142,10 @@ mod tests {
             .disposition(DispositionId::Allowed)
             .severity(SeverityId::Informational)
             .src_endpoint_addr("10.42.0.1".parse().unwrap(), 48201)
-            .auth_type(AuthTypeId::Other, "NSSH1")
-            .protocol_ver("NSSH1")
             .message("SSH handshake accepted via NSSH1")
             .build();
 
         let json = event.to_json().unwrap();
         assert_eq!(json["class_uid"], 4007);
-        assert_eq!(json["auth_type"], "NSSH1");
-        assert_eq!(json["auth_type_id"], 99);
     }
 }

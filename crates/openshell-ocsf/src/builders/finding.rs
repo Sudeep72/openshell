@@ -4,10 +4,10 @@
 //! Builder for Detection Finding [2004] events.
 
 use crate::builders::{CommonFields, ContextRef, EventOrigin};
-use crate::enums::{ActionId, ActivityId, ConfidenceId, DispositionId, RiskLevelId, SeverityId};
+use crate::enums::{ActionId, ActivityId, ConfidenceId, DispositionId, SeverityId};
 use crate::events::EventClass;
 use crate::events::{DetectionFindingEvent, OcsfEvent};
-use crate::objects::{Attack, Evidence, FindingInfo, Remediation};
+use crate::objects::{Evidence, FindingInfo, Remediation};
 
 /// Builder for Detection Finding [2004] events.
 pub struct DetectionFindingBuilder<'a> {
@@ -18,12 +18,9 @@ pub struct DetectionFindingBuilder<'a> {
     disposition: Option<DispositionId>,
     finding_info: Option<FindingInfo>,
     evidences: Vec<Evidence>,
-    attacks: Vec<Attack>,
     remediation: Option<Remediation>,
     is_alert: Option<bool>,
     confidence: Option<ConfidenceId>,
-    risk_level: Option<RiskLevelId>,
-    log_source: Option<String>,
     correlation_uid: Option<String>,
 }
 
@@ -41,12 +38,9 @@ impl<'a> DetectionFindingBuilder<'a> {
             disposition: None,
             finding_info: None,
             evidences: Vec::new(),
-            attacks: Vec::new(),
             remediation: None,
             is_alert: None,
             confidence: None,
-            risk_level: None,
-            log_source: None,
             correlation_uid: None,
         }
     }
@@ -66,16 +60,6 @@ impl<'a> DetectionFindingBuilder<'a> {
         self.confidence = Some(id);
         self
     }
-    #[must_use]
-    pub fn risk_level(mut self, id: RiskLevelId) -> Self {
-        self.risk_level = Some(id);
-        self
-    }
-    #[must_use]
-    pub fn log_source(mut self, source: impl Into<String>) -> Self {
-        self.log_source = Some(source.into());
-        self
-    }
 
     /// Set the identifier shared by events about the same incident.
     #[must_use]
@@ -91,24 +75,10 @@ impl<'a> DetectionFindingBuilder<'a> {
         self
     }
 
-    /// Add evidence key-value pair.
-    #[must_use]
-    pub fn evidence(mut self, key: &str, value: &str) -> Self {
-        self.evidences.push(Evidence::from_pairs(&[(key, value)]));
-        self
-    }
-
     /// Add evidence from multiple pairs.
     #[must_use]
     pub fn evidence_pairs(mut self, pairs: &[(&str, &str)]) -> Self {
         self.evidences.push(Evidence::from_pairs(pairs));
-        self
-    }
-
-    /// Add a MITRE ATT&CK mapping.
-    #[must_use]
-    pub fn attack(mut self, attack: Attack) -> Self {
-        self.attacks.push(attack);
         self
     }
 
@@ -121,9 +91,6 @@ impl<'a> DetectionFindingBuilder<'a> {
             EventOrigin::Supervisor => &["security_control", "container", "host"],
         };
         let mut metadata = self.ctx.metadata(profiles);
-        if let Some(source) = self.log_source {
-            metadata.log_source = Some(source);
-        }
         metadata.correlation_uid = self.correlation_uid;
 
         let base = self.ctx.base_event(
@@ -144,15 +111,11 @@ impl<'a> DetectionFindingBuilder<'a> {
             } else {
                 Some(self.evidences)
             },
-            attacks: if self.attacks.is_empty() {
-                None
-            } else {
-                Some(self.attacks)
-            },
+            attacks: None,
             remediation: self.remediation,
             is_alert: self.is_alert,
             confidence: self.confidence,
-            risk_level: self.risk_level,
+            risk_level: None,
             action: self.action,
             disposition: self.disposition,
         })
@@ -212,19 +175,12 @@ mod tests {
             .severity(SeverityId::High)
             .is_alert(true)
             .confidence(ConfidenceId::High)
-            .risk_level(RiskLevelId::High)
             .unmapped("source_rule", "nonce_replay")
             .finding_info(
                 FindingInfo::new("nssh1-replay-abc", "NSSH1 Nonce Replay Attack")
                     .with_desc("A nonce was replayed."),
             )
-            .evidence("nonce", "0xdeadbeef")
-            .attack(Attack::mitre(
-                "T1550",
-                "Use Alternate Authentication Material",
-                "TA0008",
-                "Lateral Movement",
-            ))
+            .evidence_pairs(&[("nonce", "0xdeadbeef")])
             .message("NSSH1 nonce replay detected")
             .build();
 
