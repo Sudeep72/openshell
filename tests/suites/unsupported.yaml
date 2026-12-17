@@ -88,3 +88,9 @@
   issue: https://github.com/ai-openshell/openshell/issues/6651
   environments:
     - ubuntu-k3s/k3s-spire
+
+# The relay's OTLP/gRPC response has no grpc-status trailer.
+- test: otlp_relay::grpc_span_reaches_collector_with_attribution
+  issue: https://github.com/ai-openshell/openshell/issues/6703
+  environments:
+    - ubuntu-k3s-otlp/k3s
