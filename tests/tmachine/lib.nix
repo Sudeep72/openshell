@@ -164,14 +164,18 @@ rec {
       # Prints an environment's boot files, for TMACHINE_RESOLVE_ENVIRONMENT:
       # it builds `${envsAttr}.<environment>` from the checkout's flake.
       # tmachine runs it when it isn't given --environment-dir; the binary
-      # makes no git or Nix calls itself.
+      # makes no git or Nix calls itself. TMACHINE_NIX_ARGS, split on
+      # whitespace, adds arguments to that build (README, "Using tmachine
+      # from another repository").
       resolveEnvironment = pkgs.writeShellApplication {
         name = "${name}-resolve-environment";
         runtimeInputs = [ pkgs.git ];
         text = ''
           root=$(git rev-parse --show-toplevel)
+          # -d "": read every line; read returns 1 at the end of its input.
+          read -r -d "" -a nix_args <<<"''${TMACHINE_NIX_ARGS:-}" || true
           # nix comes from PATH: the wrappers run under `nix run`.
-          exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
+          exec nix build "''${nix_args[@]}" --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
         '';
       };
 
@@ -215,7 +219,7 @@ rec {
         };
     in
     {
-      inherit config mkTestRunner;
+      inherit config mkTestRunner resolveEnvironment;
       tmachine = pkgs.writeShellApplication {
         inherit name;
         runtimeInputs = vmTools;
