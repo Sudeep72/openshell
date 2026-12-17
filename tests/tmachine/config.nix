@@ -223,6 +223,7 @@ let
     machine = "ubuntu";
     driver = "podman";
     use_galaxy = false;
+    inputs.ubuntu_podman_mode = podman;
     playbooks = [
       "ansible/playbooks/disable-unattended-upgrades.yaml"
       "ansible/playbooks/nextest.yaml"
@@ -587,6 +588,7 @@ let
         ];
         inputs = {
           openshell_cli_binary = "../../artifacts/binaries/${muslTarget}/openshell";
+          openshell_sandbox_binary = "../../artifacts/binaries/${muslTarget}/openshell-sandbox";
           openshell_gateway_binary = "../../artifacts/binaries/${gnuTarget}/openshell-gateway";
           openshell_driver_docker_binary = "../../artifacts/drivers/${gnuTarget}/openshell-driver-docker";
           openshell_driver_podman_binary = "../../artifacts/drivers/${gnuTarget}/openshell-driver-podman";

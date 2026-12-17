@@ -39,6 +39,31 @@
         executable: /bin/bash
       changed_when: false
 
+    # Ubuntu's package enables the system socket and the users' socket. The
+    # tmachine environments expect exactly one Podman socket, the one their
+    # podman-<mode> playbook enables, so turn the other off.
+    - name: Disable the system Podman socket for rootless
+      become: true
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+      loop:
+        - podman.socket
+        - podman.service
+      when: ubuntu_podman_mode == 'rootless'
+
+    - name: Mask the user Podman socket for rootful
+      become: true
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - mask
+          - --global
+          - podman.socket
+      changed_when: true
+      when: ubuntu_podman_mode == 'rootful'
+
     - name: Report the installed Podman version
       ansible.builtin.command:
         argv:
