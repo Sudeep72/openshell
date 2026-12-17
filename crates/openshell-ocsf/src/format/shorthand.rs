@@ -448,17 +448,6 @@ impl OcsfEvent {
                         format!("{host}{port}")
                     })
                     .unwrap_or_default();
-                let auth_ctx = e
-                    .auth_type
-                    .as_ref()
-                    .map(|id| {
-                        let label = e
-                            .auth_type_custom_label
-                            .as_deref()
-                            .unwrap_or_else(|| id.label());
-                        format!(" [auth:{label}]")
-                    })
-                    .unwrap_or_default();
 
                 let detail = [
                     if action.is_empty() { "" } else { &action },
@@ -474,7 +463,7 @@ impl OcsfEvent {
                 } else {
                     format!(" {detail}")
                 };
-                format!("SSH:{activity} {sev}{detail}{auth_ctx}")
+                format!("SSH:{activity} {sev}{detail}")
             }
 
             Self::Authentication(e) => {
@@ -650,7 +639,7 @@ impl OcsfEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::enums::{ActionId, AuthTypeId, ConfidenceId, DispositionId, LaunchTypeId, StateId};
+    use crate::enums::{ActionId, ConfidenceId, DispositionId, LaunchTypeId, StateId};
     use crate::events::EventClass;
     use crate::events::base_event::BaseEventData;
     use crate::events::{
@@ -665,7 +654,6 @@ mod tests {
             product: Product::openshell_sandbox("0.1.0"),
             profiles: vec!["security_control".to_string()],
             uid: Some("sandbox-abc123".to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }
@@ -726,7 +714,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -753,7 +740,6 @@ mod tests {
             connection_info: Some(ConnectionInfo::new("tcp")),
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: Some(3),
             is_src_dst_assignment_known: Some(true),
         });
 
@@ -892,7 +878,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -919,7 +904,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -946,7 +930,6 @@ mod tests {
             connection_info: None,
             action: None,
             disposition: None,
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
 
@@ -1006,7 +989,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Denied),
             disposition: Some(DispositionId::Blocked),
-            observation_point_id: None,
             is_src_dst_assignment_known: None,
         });
         event.format_shorthand()
@@ -1114,18 +1096,12 @@ mod tests {
             src_endpoint: Some(Endpoint::from_ip_str("10.42.0.1", 48201)),
             dst_endpoint: None,
             actor: None,
-            auth_type: Some(AuthTypeId::Other),
-            auth_type_custom_label: Some("NSSH1".to_string()),
-            protocol_ver: None,
             action: Some(ActionId::Allowed),
             disposition: None,
         });
 
         let shorthand = event.format_shorthand();
-        assert_eq!(
-            shorthand,
-            "SSH:OPEN [INFO] ALLOWED 10.42.0.1:48201 [auth:NSSH1]"
-        );
+        assert_eq!(shorthand, "SSH:OPEN [INFO] ALLOWED 10.42.0.1:48201");
     }
 
     #[test]
@@ -1235,11 +1211,9 @@ mod tests {
             },
             finding_info: FindingInfo::new("nssh1-replay-abc", "NSSH1 Nonce Replay Attack"),
             evidences: None,
-            attacks: None,
             remediation: None,
             is_alert: Some(true),
             confidence: Some(ConfidenceId::High),
-            risk_level: None,
             action: None,
             disposition: Some(DispositionId::Blocked),
         });
@@ -1263,11 +1237,9 @@ mod tests {
                 "matched_content",
                 "must-not-appear",
             )])]),
-            attacks: None,
             remediation: None,
             is_alert: None,
             confidence: None,
-            risk_level: None,
             action: None,
             disposition: None,
         });
@@ -1294,11 +1266,9 @@ mod tests {
                 "matched \"value\"\nFINDING:FORGED",
             ),
             evidences: None,
-            attacks: None,
             remediation: None,
             is_alert: None,
             confidence: None,
-            risk_level: None,
             action: None,
             disposition: None,
         });
@@ -1343,7 +1313,6 @@ mod tests {
             state: Some(StateId::Enabled),
             state_custom_label: Some("LOADED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -1372,7 +1341,6 @@ mod tests {
             state: Some(StateId::Other),
             state_custom_label: Some("APPROVED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         let shorthand = event.format_shorthand();
@@ -1399,7 +1367,6 @@ mod tests {
             state: Some(StateId::Other),
             state_custom_label: Some("REJECTED".to_string()),
             security_level: None,
-            prev_security_level: None,
         });
 
         assert_eq!(

@@ -118,9 +118,6 @@ impl SshActivityBuilder<'_, HasSshEndpoint> {
             src_endpoint: self.src_endpoint,
             dst_endpoint: self.dst_endpoint,
             actor: self.actor,
-            auth_type: None,
-            auth_type_custom_label: None,
-            protocol_ver: None,
             action: self.action,
             disposition: self.disposition,
         })

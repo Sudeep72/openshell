@@ -59,7 +59,6 @@ impl<'a> ConfigStateChangeBuilder<'a> {
             state: self.state_id,
             state_custom_label: self.state_label,
             security_level: self.security_level,
-            prev_security_level: None,
         })
     }
 }

@@ -258,7 +258,6 @@ impl EventContext {
             product,
             profiles,
             uid: Some(uuid::Uuid::new_v4().to_string()),
-            log_source: None,
             correlation_uid: None,
         }
     }

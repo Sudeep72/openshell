@@ -30,13 +30,6 @@ pub struct DeviceConfigStateChangeEvent {
         skip_serializing_if = "Option::is_none"
     )]
     pub security_level: Option<SecurityLevelId>,
-
-    #[serde(
-        rename = "prev_security_level_id",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub prev_security_level: Option<SecurityLevelId>,
 }
 
 impl Serialize for DeviceConfigStateChangeEvent {
@@ -50,7 +43,6 @@ impl Serialize for DeviceConfigStateChangeEvent {
 
         insert_enum_pair_custom!(obj, "state", self.state, self.state_custom_label);
         insert_enum_pair!(obj, "security_level", self.security_level);
-        insert_enum_pair!(obj, "prev_security_level", self.prev_security_level);
 
         base_val.serialize(serializer)
     }
@@ -75,7 +67,6 @@ mod tests {
                 product: Product::openshell_sandbox("0.1.0"),
                 profiles: vec!["security_control".to_string()],
                 uid: Some("sandbox-abc123".to_string()),
-                log_source: None,
                 correlation_uid: None,
             },
         );
@@ -88,7 +79,6 @@ mod tests {
             state: Some(StateId::Enabled),
             state_custom_label: None,
             security_level: Some(SecurityLevelId::Secure),
-            prev_security_level: Some(SecurityLevelId::Unknown),
         };
 
         let json = serde_json::to_value(&event).unwrap();

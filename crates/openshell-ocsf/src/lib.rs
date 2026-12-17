@@ -48,16 +48,16 @@ pub use events::{
 
 // --- Enum types ---
 pub use enums::{
-    ActionId, ActivityId, AuthProtocolId, AuthTypeId, ConfidenceId, ConnectionDirectionId,
-    DeviceTypeId, DispositionId, HttpMethod, LaunchTypeId, OcsfEnum, OsTypeId, RiskLevelId,
-    SecurityLevelId, SeverityId, StateId, StatusId, UserTypeId,
+    ActionId, ActivityId, AuthProtocolId, ConfidenceId, ConnectionDirectionId, DeviceTypeId,
+    DispositionId, HttpMethod, LaunchTypeId, OcsfEnum, OsTypeId, SecurityLevelId, SeverityId,
+    StateId, StatusId, UserTypeId,
 };
 
 // --- Object types ---
 pub use objects::{
-    Actor, AiModel, Api, Attack, ConnectionInfo, Container, Device, Endpoint, Evidence,
-    FindingInfo, FirewallRule, Group, HttpRequest, HttpResponse, Image, KeyValue, Metadata, OsInfo,
-    Process, Product, Remediation, ResourceDetails, Service, Tactic, Technique, Url, User,
+    Actor, AiModel, Api, ConnectionInfo, Container, Device, Endpoint, Evidence, FindingInfo,
+    FirewallRule, Group, HttpRequest, HttpResponse, Image, KeyValue, Metadata, OsInfo, Process,
+    Product, Remediation, ResourceDetails, Service, Url, User,
 };
 
 // --- Sanitizers ---

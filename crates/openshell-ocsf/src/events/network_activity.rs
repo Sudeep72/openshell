@@ -54,10 +54,6 @@ pub struct NetworkActivityEvent {
     )]
     pub disposition: Option<DispositionId>,
 
-    /// Observation point ID (v1.6.0+).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub observation_point_id: Option<u8>,
-
     /// Whether src/dst assignment is known (v1.6.0+).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_src_dst_assignment_known: Option<bool>,
@@ -80,7 +76,6 @@ impl Serialize for NetworkActivityEvent {
         insert_optional!(obj, "connection_info", self.connection_info);
         insert_enum_pair!(obj, "action", self.action);
         insert_enum_pair!(obj, "disposition", self.disposition);
-        insert_optional!(obj, "observation_point_id", self.observation_point_id);
         insert_optional!(
             obj,
             "is_src_dst_assignment_known",
@@ -111,7 +106,6 @@ mod tests {
                     product: Product::openshell_sandbox("0.1.0"),
                     profiles: vec!["security_control".to_string(), "network_proxy".to_string()],
                     uid: Some("sandbox-abc123".to_string()),
-                    log_source: None,
                     correlation_uid: None,
                 },
             ),
@@ -123,7 +117,6 @@ mod tests {
             connection_info: None,
             action: Some(ActionId::Allowed),
             disposition: Some(DispositionId::Allowed),
-            observation_point_id: Some(2),
             is_src_dst_assignment_known: Some(true),
         };
 
@@ -135,7 +128,6 @@ mod tests {
         assert_eq!(json["disposition"], "Allowed");
         assert_eq!(json["dst_endpoint"]["domain"], "api.example.com");
         assert_eq!(json["firewall_rule"]["type"], "mechanistic");
-        assert_eq!(json["observation_point_id"], 2);
         assert_eq!(json["is_src_dst_assignment_known"], true);
     }
 }

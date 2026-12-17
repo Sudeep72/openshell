@@ -217,7 +217,6 @@ impl NetworkActivityBuilder<'_, HasNetworkEndpoint> {
             connection_info: self.connection_info,
             action: self.action,
             disposition: self.disposition,
-            observation_point_id: None,
             is_src_dst_assignment_known: Some(true),
         })
     }

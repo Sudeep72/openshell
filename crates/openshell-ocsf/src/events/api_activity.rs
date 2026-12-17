@@ -103,7 +103,6 @@ mod tests {
                 product: Product::openshell_sandbox("0.1.0"),
                 profiles: vec!["ai_operation".to_string()],
                 uid: None,
-                log_source: None,
                 correlation_uid: None,
             },
         );

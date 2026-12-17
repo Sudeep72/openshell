@@ -111,11 +111,9 @@ impl<'a> DetectionFindingBuilder<'a> {
             } else {
                 Some(self.evidences)
             },
-            attacks: None,
             remediation: self.remediation,
             is_alert: self.is_alert,
             confidence: self.confidence,
-            risk_level: None,
             action: self.action,
             disposition: self.disposition,
         })
