@@ -59,7 +59,9 @@ rec {
         in
         if seen == null then
           acc ++ [ entry ]
-        else if toString seen.src == toString entry.src then
+        else if
+          toString seen.src == toString entry.src && (seen.zstd or false) == (entry.zstd or false)
+        then
           acc
         else
           throw "environment ${name}: two features put different files at ${entry.path} on the inputs disk"

@@ -74,7 +74,27 @@ in
           consumerFile
         ];
       };
+      duplicateImage =
+        zstd:
+        library.mkEnvironment {
+          name = "duplicate-image";
+          base = bases.ubuntu // {
+            images = [
+              {
+                path = "fixture";
+                src = ./checks.nix;
+              }
+              {
+                path = "fixture";
+                src = ./checks.nix;
+                inherit zstd;
+              }
+            ];
+          };
+        };
     in
+    assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
+    assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
     assert expect features.keycloak "docker" true;
     assert expect features.keycloak "podman" true;
     assert expect features.keycloak "k3s" false;
