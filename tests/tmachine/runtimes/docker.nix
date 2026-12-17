@@ -2,6 +2,7 @@
 
 {
   lib,
+  quoteWord,
   unit,
   mkLayer,
   runtimeFact,
@@ -37,11 +38,11 @@
             ExecStart=-docker rm --force --volumes ${container.name}
             ExecStart=docker run --detach --name ${container.name} ${
               lib.concatStringsSep " " (
-                map (p: "--publish ${p}") (container.ports or [ ])
-                ++ lib.mapAttrsToList (k: v: "--env ${k}=${v}") (container.env or { })
-                ++ map (v: "--volume ${v}") (container.volumes or [ ])
+                map (p: "--publish ${quoteWord p}") (container.ports or [ ])
+                ++ lib.mapAttrsToList (k: v: "--env ${quoteWord "${k}=${v}"}") (container.env or { })
+                ++ map (v: "--volume ${quoteWord v}") (container.volumes or [ ])
                 ++ [ container.image.ref ]
-                ++ container.args or [ ]
+                ++ map quoteWord (container.args or [ ])
               )
             }
             ExecStart=${container.ready}

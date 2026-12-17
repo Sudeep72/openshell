@@ -154,7 +154,11 @@ let
       ;
     inherit mkLayer;
   };
+  # Both ExecStart and Quadlet's word lists accept double-quoted C escapes.
+  # The resulting systemd command still expands variables and specifiers.
+  quoteWord = value: builtins.toJSON (lib.replaceStrings [ "$" "%" ] [ "$$" "%%" ] value);
   docker = import ./runtimes/docker.nix {
+    inherit quoteWord;
     inherit
       lib
       unit
@@ -164,6 +168,7 @@ let
       ;
   };
   podman = import ./runtimes/podman.nix {
+    inherit quoteWord;
     inherit
       lib
       mkLayer

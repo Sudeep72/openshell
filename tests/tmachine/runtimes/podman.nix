@@ -2,6 +2,7 @@
 
 {
   lib,
+  quoteWord,
   mkLayer,
   unit,
   homeDirs,
@@ -25,9 +26,11 @@ let
       inherit (container) name ready;
       options = lib.concatStrings (
         map (p: "PublishPort=${p}\n") (container.ports or [ ])
-        ++ lib.mapAttrsToList (k: v: "Environment=${k}=${v}\n") (container.env or { })
+        ++ lib.mapAttrsToList (k: v: "Environment=${quoteWord "${k}=${v}"}\n") (container.env or { })
         ++ map (v: "Volume=${v}\n") (container.volumes or [ ])
-        ++ lib.optional ((container.args or [ ]) != [ ]) "Exec=${lib.concatStringsSep " " container.args}\n"
+        ++
+          lib.optional ((container.args or [ ]) != [ ])
+            "Exec=${lib.concatMapStringsSep " " quoteWord container.args}\n"
       );
       dir = if rootless then "home/tmachine/.config/containers/systemd" else "etc/containers/systemd";
       owner = lib.optionalAttrs rootless {
