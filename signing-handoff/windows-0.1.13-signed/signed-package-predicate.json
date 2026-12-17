@@ -1,0 +1,441 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "repository": "https://github.com/ai-openshell/openshell",
+    "branch": "windows",
+    "commit": "10526e590f11969c2cf5a3662680a0d70273ec7d",
+    "versionStamp": "0.1.13"
+  },
+  "buildRun": "https://github.com/ai-openshell/openshell/actions/runs/49924109842",
+  "buildAutomationCommit": "a6e4c5e6c17c99c2c1335c956a1214343bf9ffcf",
+  "candidateArchives": {
+    "OpenShell-Windows-0.1.13-arm64-unsigned-candidate.zip": "7943441239f919a00f470248e8a14cb8cf8c1ad8b7183e9e6fc0dd992d6437bc",
+    "OpenShell-Windows-0.1.13-x64-unsigned-candidate.zip": "461024162a1035f1d4883c46c6a29ca8e5942f7516073ab63dee06464c1a2389"
+  },
+  "finalPackages": {
+    "arm64": {
+      "file": "OpenShell-Windows-0.1.13-arm64.zip",
+      "sha256": "12591496f9cb469ec192244c5a6993be5073288c8ab73a7b9030f61e9f3ddf17",
+      "size": 56692258,
+      "authenticode": {
+        "result": "valid-timestamped",
+        "verifiedFiles": 22,
+        "publisher": "NVIDIA Corporation"
+      },
+      "runtimeLinkage": {
+        "crt": "static",
+        "z3": "static",
+        "z3DllIncluded": false,
+        "signedPeImportAudit": "passed"
+      },
+      "manifestIntegrity": "passed",
+      "executableLaunches": "passed",
+      "launchEnvironment": "native-arm64",
+      "nativeMxcRuntime": {
+        "passed": 10,
+        "failed": 0,
+        "skipped": 0
+      },
+      "gatewayKillAndRestart": "passed",
+      "sandboxExecAndRestart": "passed",
+      "injectedCaHttps": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0
+      },
+      "signedPayloadHashesUnchangedAfterTests": true
+    },
+    "x64": {
+      "file": "OpenShell-Windows-0.1.13-x64.zip",
+      "sha256": "81bbf3a422adbeb8e4b1c9d85aef7ccf625769efd8c92edb5b119ecb75c14495",
+      "size": 60544175,
+      "authenticode": {
+        "result": "valid-timestamped",
+        "verifiedFiles": 22,
+        "publisher": "NVIDIA Corporation"
+      },
+      "runtimeLinkage": {
+        "crt": "static",
+        "z3": "static",
+        "z3DllIncluded": false,
+        "signedPeImportAudit": "passed"
+      },
+      "manifestIntegrity": "passed",
+      "executableLaunches": "passed",
+      "launchEnvironment": "x64-emulation-on-arm64",
+      "nativeMxcRuntime": "unqualified-not-tested",
+      "gatewayKillAndRestart": "not-tested",
+      "sandboxExecAndRestart": "not-tested",
+      "injectedCaHttps": "not-tested",
+      "signedPayloadHashesUnchangedAfterTests": true
+    }
+  },
+  "signedPayloads": [
+    {
+      "architecture": "arm64",
+      "path": "bin/openshell-gateway.exe",
+      "member": null,
+      "inputSha256": "786cb7228c099fa51acedc0e71100465657b61e1117849580bc3e75f49973b9c",
+      "signedSha256": "d3ebe30fb4e6e6de41bb4d1638dfa9d891c06278008ab5c2735f31e519147de9",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "bin/openshell-supervisor.exe",
+      "member": null,
+      "inputSha256": "1f0ed6848ced9ef286c093e3cbb9a4ca302187371eae2d473cbdf6892422ea1a",
+      "signedSha256": "b52facede38d44b9ab39813826ef63130d3c4cd1b8ef2416a5973efba9388798",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "bin/openshell-windows-sandbox.exe",
+      "member": null,
+      "inputSha256": "46056718e804815ceacbb0475c03635a0a4152d348d3e5a340013eac756f7369",
+      "signedSha256": "a8cab7f10d313623d19baa1540e1eb53161ea4931b264d815dcfc8c19064df52",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "bin/openshell.exe",
+      "member": null,
+      "inputSha256": "4657699bc3746eee9b4aec402c9979472c85d89cbc0a8644d43a073d3ae4afd0",
+      "signedSha256": "f73babb24ec98b809f9bacc490cddb30eddf7ca71260aff33dbed47c23ed104e",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "examples/powershell/harness.ps1",
+      "member": null,
+      "inputSha256": "1b2e01124746f06b93ea2df30e589794cd9afa4ece3cf9f833cf978e7c9ad931",
+      "signedSha256": "3b3ea1249e5d09e5404db7f3dc6740a01d4a5425a7c5501550a403e8db672f1d",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "scripts/Initialize-OpenShell.ps1",
+      "member": null,
+      "inputSha256": "8f0c714670dc1322af5c20c5b506996e5ce53815d4aac58f9bdfe05283a6f292",
+      "signedSha256": "9027cbdc4e951e326b34dbde0f67f3d6bb2c31f4d5a3a10eca512cb7c7fb46df",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "scripts/Start-OpenShell.ps1",
+      "member": null,
+      "inputSha256": "4d30fcf8313fd9b471a481b685678d349f823277dd33da4b80d34a571b71bc67",
+      "signedSha256": "c0782a35385e86e6b6abd5e80a90fde000bdb1d3420a940e2b6e075150d0ea13",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "scripts/Test-OpenShellHost.ps1",
+      "member": null,
+      "inputSha256": "755f99090d5ccfcaa6ebc9007510b12ab6a0ebf6ffba04e249328b56bae60f69",
+      "signedSha256": "4125ffb191f0c264ccd463046617cc03f4bdfd2896adaa6c55d99ca9986b2507",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "scripts/Test-OpenShellPackage.ps1",
+      "member": null,
+      "inputSha256": "2cc29597087f724df8669155ffe51bb8e41beb89206d674440875f3e14f82084",
+      "signedSha256": "4d1e8434692701e17b1ee976b5850e0fe2574b78f0e3f982f1995260f6ede346",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/client.js",
+      "inputSha256": "1abd1af252095f0c24c32d7467add934904d1d3d8988e308bb3396a134be78b2",
+      "signedSha256": "05e157cfd0f0fbb4cc5a33df961b47dce29b4c820a1abd7fc9c36374717d9757",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/datamodel_pb.js",
+      "inputSha256": "c3207ff5a78ebbc7f89e602c3b1f943216608db17124ff3d69a9323ab68681d6",
+      "signedSha256": "20c46f4654c3a1bc72c2b229ca43c60f83451bd39a90f3303533b72b8df5ad8c",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/google/rpc/error_details_pb.js",
+      "inputSha256": "e81fd405a1115b35cbc07332c4734a8884fc2667d128505338f9e4d08a883e04",
+      "signedSha256": "7eb15c54f9a54fd76b1c3bbd6080e9e71d4bc918a2b627f4bc10221d4863fa1a",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/errors.js",
+      "inputSha256": "e83bd51543364e7c6d3720a1e1ef7595d0b38a07d805c7fbb9a5233636c78505",
+      "signedSha256": "3b1f99752389cbff537d339535971f67693a257001a46c58404131e995d4c708",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/index.js",
+      "inputSha256": "1c204795a5fa29ef2867b234a3d0db7427ddff1a77bc83414da8b9bde09e454a",
+      "signedSha256": "d6811002755969ab8783c0ac7cf99a0bf375a71837c6cbd7d22656351fce1092",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/oidc.js",
+      "inputSha256": "098210f303b85269d0bbdd93dee322f6198d72f0db05f4829dd4cca0372fc64d",
+      "signedSha256": "07597e3412402ceaff50cb8191bed2bbf4a47dd95729dfb2668b1764fb21b7a9",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/openshell_pb.js",
+      "inputSha256": "a5b14ad8d60bb1571d13513a6313bc9a525348142a2ae51929c5862f01cff023",
+      "signedSha256": "21ff95032b515826a26d8c65fe6340184ab5159e4920a1ec63e9a0f30c2dd0af",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/options_pb.js",
+      "inputSha256": "fa5bf081f0030650a181ee189a553f828a553f6e5708edf2ed057487d8d95d3e",
+      "signedSha256": "48313a7fe8c945aa8f722c5cb654c8815e78f0eccf812c0ce6786356eb4b8c88",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/providers.js",
+      "inputSha256": "c7c93e1800eee5ac9d5723508dcf8ffa2037f8dae2f6a7fcb144a838b9e7d919",
+      "signedSha256": "555b29f6ab5eea76cadd49ba335ab1087e60ed7b51ca19dd8341eab0d0fce7b7",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/raw.js",
+      "inputSha256": "a9e978d239c9138bdb66e4abfb711e2fc7e6774f33d8a62c6e993527fbd38156",
+      "signedSha256": "ddfc794c4fa29b139ebe9931a22737ca7c71311a0afca50a26764f911bc42113",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/sandbox_pb.js",
+      "inputSha256": "a9b0bbf032a848ea3d111d8f225948f5413177ec57a1dee7742788b09eb9d285",
+      "signedSha256": "2b5102e11628aed758b086f666cbfab679ea62b3ddd8bc16b6bf370a6d03364f",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/ssh-validate.js",
+      "inputSha256": "353a64392126f963926b36ddd2399339131419d2c465722f6bf83a7b46e2c5c6",
+      "signedSha256": "2b200d3b12522425ee38055c5fc18b4e7a1373d091fb5c2ad96007be9fa86039",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "arm64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/transport.js",
+      "inputSha256": "bc104ca30e9169a1e2e8e44b716e2656b7fe8594e62454d297944890eaa5461a",
+      "signedSha256": "b0d7925c21f1ff0b7342e29e3b2a5c61b34a22066f603640e35e2e584513ceec",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "bin/openshell-gateway.exe",
+      "member": null,
+      "inputSha256": "33eba8ff02ad3a8cb3a70922d614966281cc089374991d81488d4e0a6a9fbd9d",
+      "signedSha256": "fa52af9c5295d87da21422c8633a007503fadf9abb0b10436eb4e883221de59d",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "bin/openshell-supervisor.exe",
+      "member": null,
+      "inputSha256": "cc1aef6dcba5c6428f7749e6cf627fa85d40d99e74484fd9c08dc98dc1c6a57d",
+      "signedSha256": "0304ac560431c16d6c85b440fe3002ca7d1aca818ce37d486bd63169d81c2d2e",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "bin/openshell-windows-sandbox.exe",
+      "member": null,
+      "inputSha256": "f70ea897cedf101cbf38dcbebc351815d18d11cf548599a1589d4570e954e075",
+      "signedSha256": "bd983b56d94ba91cff926b4f3b3726f60b240493ab183e497aa4cd97709281c2",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "bin/openshell.exe",
+      "member": null,
+      "inputSha256": "c1744840adbe465304848588d6ce768700535b9ce44851eb820d00861fc76bfa",
+      "signedSha256": "9491cbfffbbbf7887790ba2a010b18ea06edb6867ef3c9f14ba3857c0d594fa1",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "examples/powershell/harness.ps1",
+      "member": null,
+      "inputSha256": "1b2e01124746f06b93ea2df30e589794cd9afa4ece3cf9f833cf978e7c9ad931",
+      "signedSha256": "3b3ea1249e5d09e5404db7f3dc6740a01d4a5425a7c5501550a403e8db672f1d",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "scripts/Initialize-OpenShell.ps1",
+      "member": null,
+      "inputSha256": "8f0c714670dc1322af5c20c5b506996e5ce53815d4aac58f9bdfe05283a6f292",
+      "signedSha256": "9027cbdc4e951e326b34dbde0f67f3d6bb2c31f4d5a3a10eca512cb7c7fb46df",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "scripts/Start-OpenShell.ps1",
+      "member": null,
+      "inputSha256": "4d30fcf8313fd9b471a481b685678d349f823277dd33da4b80d34a571b71bc67",
+      "signedSha256": "c0782a35385e86e6b6abd5e80a90fde000bdb1d3420a940e2b6e075150d0ea13",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "scripts/Test-OpenShellHost.ps1",
+      "member": null,
+      "inputSha256": "755f99090d5ccfcaa6ebc9007510b12ab6a0ebf6ffba04e249328b56bae60f69",
+      "signedSha256": "4125ffb191f0c264ccd463046617cc03f4bdfd2896adaa6c55d99ca9986b2507",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "scripts/Test-OpenShellPackage.ps1",
+      "member": null,
+      "inputSha256": "2cc29597087f724df8669155ffe51bb8e41beb89206d674440875f3e14f82084",
+      "signedSha256": "4d1e8434692701e17b1ee976b5850e0fe2574b78f0e3f982f1995260f6ede346",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/client.js",
+      "inputSha256": "1abd1af252095f0c24c32d7467add934904d1d3d8988e308bb3396a134be78b2",
+      "signedSha256": "05e157cfd0f0fbb4cc5a33df961b47dce29b4c820a1abd7fc9c36374717d9757",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/datamodel_pb.js",
+      "inputSha256": "c3207ff5a78ebbc7f89e602c3b1f943216608db17124ff3d69a9323ab68681d6",
+      "signedSha256": "20c46f4654c3a1bc72c2b229ca43c60f83451bd39a90f3303533b72b8df5ad8c",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/google/rpc/error_details_pb.js",
+      "inputSha256": "e81fd405a1115b35cbc07332c4734a8884fc2667d128505338f9e4d08a883e04",
+      "signedSha256": "7eb15c54f9a54fd76b1c3bbd6080e9e71d4bc918a2b627f4bc10221d4863fa1a",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/errors.js",
+      "inputSha256": "e83bd51543364e7c6d3720a1e1ef7595d0b38a07d805c7fbb9a5233636c78505",
+      "signedSha256": "3b1f99752389cbff537d339535971f67693a257001a46c58404131e995d4c708",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/index.js",
+      "inputSha256": "1c204795a5fa29ef2867b234a3d0db7427ddff1a77bc83414da8b9bde09e454a",
+      "signedSha256": "d6811002755969ab8783c0ac7cf99a0bf375a71837c6cbd7d22656351fce1092",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/oidc.js",
+      "inputSha256": "098210f303b85269d0bbdd93dee322f6198d72f0db05f4829dd4cca0372fc64d",
+      "signedSha256": "07597e3412402ceaff50cb8191bed2bbf4a47dd95729dfb2668b1764fb21b7a9",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/openshell_pb.js",
+      "inputSha256": "a5b14ad8d60bb1571d13513a6313bc9a525348142a2ae51929c5862f01cff023",
+      "signedSha256": "21ff95032b515826a26d8c65fe6340184ab5159e4920a1ec63e9a0f30c2dd0af",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/options_pb.js",
+      "inputSha256": "fa5bf081f0030650a181ee189a553f828a553f6e5708edf2ed057487d8d95d3e",
+      "signedSha256": "48313a7fe8c945aa8f722c5cb654c8815e78f0eccf812c0ce6786356eb4b8c88",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/providers.js",
+      "inputSha256": "c7c93e1800eee5ac9d5723508dcf8ffa2037f8dae2f6a7fcb144a838b9e7d919",
+      "signedSha256": "555b29f6ab5eea76cadd49ba335ab1087e60ed7b51ca19dd8341eab0d0fce7b7",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/raw.js",
+      "inputSha256": "a9e978d239c9138bdb66e4abfb711e2fc7e6774f33d8a62c6e993527fbd38156",
+      "signedSha256": "ddfc794c4fa29b139ebe9931a22737ca7c71311a0afca50a26764f911bc42113",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/gen/sandbox_pb.js",
+      "inputSha256": "a9b0bbf032a848ea3d111d8f225948f5413177ec57a1dee7742788b09eb9d285",
+      "signedSha256": "2b5102e11628aed758b086f666cbfab679ea62b3ddd8bc16b6bf370a6d03364f",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/ssh-validate.js",
+      "inputSha256": "353a64392126f963926b36ddd2399339131419d2c465722f6bf83a7b46e2c5c6",
+      "signedSha256": "2b200d3b12522425ee38055c5fc18b4e7a1373d091fb5c2ad96007be9fa86039",
+      "payloadUnchanged": true
+    },
+    {
+      "architecture": "x64",
+      "path": "sdk/nvidia-openshell-sdk-0.1.13.tgz",
+      "member": "package/dist/transport.js",
+      "inputSha256": "bc104ca30e9169a1e2e8e44b716e2656b7fe8594e62454d297944890eaa5461a",
+      "signedSha256": "b0d7925c21f1ff0b7342e29e3b2a5c61b34a22066f603640e35e2e584513ceec",
+      "payloadUnchanged": true
+    }
+  ],
+  "externalFinalization": {
+    "authenticodeSigning": true,
+    "signedPackageAssembly": true,
+    "runtimeValidation": true
+  },
+  "performedByThisWorkflow": [
+    "verify-original-candidate-provenance",
+    "verify-record-consistency",
+    "attest-final-checksums"
+  ],
+  "validationReport": {
+    "file": "OpenShell-Windows-0.1.13-validation.json",
+    "sha256": "e2de8fd4d218203f7c5cbe6bd47c38bf8dd68f52ff0f4b5ef24ef0ce8ad04072"
+  }
+}
