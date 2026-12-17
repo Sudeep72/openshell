@@ -125,7 +125,8 @@ impl TrustedSidecarConfig {
                 .cloned()
                 .unwrap_or_default();
             // Replace administrator-owned hostnames without duplicating aliases
-            // on restart or discarding unrelated caller hostnames.
+            // on restart or discarding unrelated caller hostnames. Removed contract
+            // keys intentionally persist; rollback recreates stored templates.
             for alias in &mut aliases {
                 if let Some(hosts) = alias["hostnames"].as_array_mut() {
                     hosts.retain(|host| {
@@ -159,18 +160,18 @@ impl TrustedSidecarConfig {
 
     /// Compare the admitted supervisor with its driver-rendered credential
     /// layout, then validate the injected proxy independently of the native token.
-    pub(crate) fn permits_supervisor(&self, admitted: &Pod, expected: &Pod) -> bool {
+    pub(crate) fn validate_supervisor(&self, admitted: &Pod, expected: &Pod) -> Result<(), String> {
         let (Ok(mut actual), Ok(expected)) = (
             serde_json::to_value(admitted),
             serde_json::to_value(expected),
         ) else {
-            return false;
+            return Err("supervisor.serialization: cannot inspect admitted Pod".into());
         };
         let Some(expected_volumes) = expected["spec"]["volumes"].as_array() else {
-            return false;
+            return Err("supervisor.expected_volumes: driver-rendered volumes missing".into());
         };
         let Some(actual_volumes) = actual["spec"]["volumes"].as_array() else {
-            return false;
+            return Err("supervisor.volumes: admitted volumes missing".into());
         };
         let native_names: Vec<_> = expected_volumes
             .iter()
@@ -181,7 +182,7 @@ impl TrustedSidecarConfig {
             .iter()
             .any(|name| native_names.contains(&name.as_str()))
         {
-            return false;
+            return Err("supervisor.volume_names: proxy volumes overlap native volumes".into());
         }
         let native_secrets: Vec<_> = expected_volumes
             .iter()
@@ -193,7 +194,7 @@ impl TrustedSidecarConfig {
                 .find(|v| v["name"] == expected["name"])
                 .is_some_and(|v| contains_expected(v, expected))
         }) {
-            return false;
+            return Err("supervisor.native_volumes: native volume sources changed".into());
         }
         if !actual_volumes.iter().all(|volume| {
             native_names.contains(&volume["name"].as_str().unwrap_or_default())
@@ -205,7 +206,9 @@ impl TrustedSidecarConfig {
                     && volume.get("csi").is_none()
                     && !references_secrets(volume, &native_secrets))
         }) {
-            return false;
+            return Err(
+                "supervisor.extra_volume: unapproved source or private Secret reference".into(),
+            );
         }
         if !contains_expected(
             &actual["spec"]["securityContext"],
@@ -227,13 +230,13 @@ impl TrustedSidecarConfig {
                         .any(|gate| gate["name"] == "openshell.ai/bootstrap")
                 })
         {
-            return false;
+            return Err("supervisor.identity: security context, account, ownership, labels, or gate changed".into());
         }
         let Some(native) = expected["spec"]["containers"]
             .as_array()
             .and_then(|containers| containers.first())
         else {
-            return false;
+            return Err("supervisor.native_container: driver-rendered container missing".into());
         };
         let containers: Vec<_> = ["containers", "initContainers"]
             .into_iter()
@@ -252,7 +255,7 @@ impl TrustedSidecarConfig {
                 .count()
                 != 1
         {
-            return false;
+            return Err("supervisor.native_placement: native container must remain a unique regular container".into());
         }
         for container in containers {
             if container["name"] == native["name"] {
@@ -260,7 +263,7 @@ impl TrustedSidecarConfig {
                 // environment, and credential mounts remain driver-owned.
                 for probe in ["readinessProbe", "livenessProbe", "startupProbe"] {
                     if container[probe]["exec"] != native[probe]["exec"] {
-                        return false;
+                        return Err(format!("supervisor.exec_probe: {probe} changed"));
                     }
                 }
                 for field in [
@@ -282,7 +285,7 @@ impl TrustedSidecarConfig {
                         contains_expected(&container[field], &native[field])
                     };
                     if !matches {
-                        return false;
+                        return Err(format!("supervisor.native_field: {field} changed"));
                     }
                 }
             } else if ["volumeMounts", "volumeDevices"].into_iter().any(|field| {
@@ -297,7 +300,7 @@ impl TrustedSidecarConfig {
                 || container["securityContext"]["runAsGroup"]
                     == native["securityContext"]["runAsGroup"]
             {
-                return false;
+                return Err("supervisor.credential_isolation: injected container shares native mounts, Secrets, or identity".into());
             }
         }
         // Only the unchanged native supervisor projections are exempt from the
@@ -310,7 +313,7 @@ impl TrustedSidecarConfig {
                     native["name"] == volume["name"] && native.get("projected").is_some()
                 })
             });
-        self.permits_value(&actual)
+        self.validate_value(&actual)
     }
 
     pub(crate) fn mutate_pod(&self, pod: &mut Pod) {
@@ -319,14 +322,75 @@ impl TrustedSidecarConfig {
         *pod = serde_json::from_value(value).expect("deserialize supervisor Pod");
     }
 
-    pub(crate) fn permits(&self, pod: &Pod) -> bool {
+    pub(crate) fn validate_pod(&self, pod: &Pod) -> Result<(), String> {
         let Ok(value) = serde_json::to_value(pod) else {
-            return false;
+            return Err("pod.serialization: cannot inspect admitted Pod".into());
         };
-        self.permits_value(&value)
+        self.validate_value(&value)
     }
 
-    fn permits_value(&self, pod: &Value) -> bool {
+    /// Keep bootstrap credentials and driver-owned storage out of injected helpers.
+    pub(crate) fn validate_workload_volumes(
+        &self,
+        pod: &Pod,
+        protected_volumes: &[&str],
+        bootstrap_secret: &str,
+    ) -> Result<(), String> {
+        if self
+            .allowed_volumes
+            .iter()
+            .any(|volume| protected_volumes.contains(&volume.as_str()))
+        {
+            return Err(
+                "workload.volume_names: proxy contract overlaps driver-owned storage".into(),
+            );
+        }
+        let pod = serde_json::to_value(pod)
+            .map_err(|_| "workload.serialization: cannot inspect volumes".to_string())?;
+        let spec = &pod["spec"];
+        let secrets = [bootstrap_secret];
+        for volume in spec["volumes"].as_array().into_iter().flatten() {
+            if !protected_volumes.contains(&volume["name"].as_str().unwrap_or_default())
+                && references_secrets(volume, &secrets)
+            {
+                return Err(
+                    "workload.private_secret: injected volume aliases the bootstrap Secret".into(),
+                );
+            }
+        }
+        for container in ["containers", "initContainers"]
+            .into_iter()
+            .flat_map(|field| spec[field].as_array().into_iter().flatten())
+        {
+            let name = container["name"].as_str().unwrap_or_default();
+            let native = matches!(
+                name,
+                "agent" | "workspace-init" | "openshell-sandbox-bootstrap"
+            );
+            if name != "openshell-sandbox-bootstrap" && references_secrets(container, &secrets) {
+                return Err(format!(
+                    "workload.private_secret: container {name} references bootstrap credentials"
+                ));
+            }
+            for mount in ["volumeMounts", "volumeDevices"]
+                .into_iter()
+                .flat_map(|field| container[field].as_array().into_iter().flatten())
+            {
+                let volume = mount["name"].as_str().unwrap_or_default();
+                if (volume == "openshell-sandbox-bootstrap"
+                    && name != "openshell-sandbox-bootstrap")
+                    || (!native && protected_volumes.contains(&volume))
+                {
+                    return Err(format!(
+                        "workload.private_volume: container {name} mounts driver-owned volume {volume}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_value(&self, pod: &Value) -> Result<(), String> {
         let spec = &pod["spec"];
         if spec["automountServiceAccountToken"] != false
             || spec["hostUsers"] == false
@@ -338,7 +402,7 @@ impl TrustedSidecarConfig {
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
         {
-            return false;
+            return Err("pod.namespaces: token automount, user/host/process namespaces, or ephemeral containers are unsafe".into());
         }
         let identity = &spec["securityContext"];
         if identity["runAsUser"] == self.uid
@@ -348,10 +412,10 @@ impl TrustedSidecarConfig {
                 .as_array()
                 .is_some_and(|groups| groups.iter().any(|group| group == self.gid))
         {
-            return false;
+            return Err("pod.identity: workload groups overlap proxy identity".into());
         }
         let Some(volumes) = spec["volumes"].as_array() else {
-            return false;
+            return Err("pod.volumes: missing volumes".into());
         };
         let tokens: Vec<_> = volumes
             .iter()
@@ -366,29 +430,39 @@ impl TrustedSidecarConfig {
             })
             .collect();
         if tokens.len() != 1 || tokens[0]["name"] != self.token_volume {
-            return false;
+            return Err("token.volume: expected exactly one approved token projection".into());
         }
         let sources = tokens[0]["projected"]["sources"]
             .as_array()
             .expect("token sources");
-        if sources.len() != 1
-            || sources[0]["serviceAccountToken"]["audience"] != self.token_audience
-            || sources[0]["serviceAccountToken"]["path"] != self.token_path
-            || sources[0]["serviceAccountToken"]["expirationSeconds"]
-                .as_u64()
-                .is_none_or(|ttl| ttl < 600 || ttl > u64::from(self.max_token_expiration_seconds))
+        if sources.len() != 1 {
+            return Err("token.sources: approved projection must have exactly one source".into());
+        }
+        let token = &sources[0]["serviceAccountToken"];
+        if token["audience"] != self.token_audience {
+            return Err("token.audience: projected audience differs from contract".into());
+        }
+        if token["path"] != self.token_path {
+            return Err("token.path: projected token filename differs from contract".into());
+        }
+        if token["expirationSeconds"]
+            .as_u64()
+            .is_none_or(|ttl| ttl < 600 || ttl > u64::from(self.max_token_expiration_seconds))
         {
-            return false;
+            return Err("token.expiration: projection lifetime is outside contract bounds".into());
         }
         let containers: Vec<_> = ["containers", "initContainers"]
             .into_iter()
             .flat_map(|field| spec[field].as_array().into_iter().flatten())
             .collect();
-        if !containers
+        if let Some(container) = containers
             .iter()
-            .all(|container| capability_free(container, &spec["securityContext"]))
+            .find(|container| !capability_free(container, &spec["securityContext"]))
         {
-            return false;
+            return Err(format!(
+                "container.capabilities: {} must remain capability-free",
+                container["name"].as_str().unwrap_or("<unnamed>")
+            ));
         }
         let proxies: Vec<_> = containers
             .iter()
@@ -404,14 +478,20 @@ impl TrustedSidecarConfig {
         {
             // A regular init container exits before the native container starts.
             // Only Kubernetes restartable init sidecars run alongside it.
-            return false;
+            return Err("proxy.placement: expected one persistent approved proxy".into());
         }
         let proxy = proxies[0];
         let security = &proxy["securityContext"];
-        if proxy["image"] != self.image
-            || security["runAsUser"] != self.uid
-            || security["runAsGroup"] != self.gid
-            || security["runAsNonRoot"] != true
+        if proxy["image"] != self.image {
+            return Err("proxy.image: injected image differs from the approved image".into());
+        }
+        if security["runAsUser"] != self.uid {
+            return Err("proxy.uid: injected UID differs from the approved UID".into());
+        }
+        if security["runAsGroup"] != self.gid {
+            return Err("proxy.gid: injected GID differs from the approved GID".into());
+        }
+        if security["runAsNonRoot"] != true
             || security["privileged"].as_bool() == Some(true)
             || security["allowPrivilegeEscalation"] != false
             || security["capabilities"]["drop"] != json!(["ALL"])
@@ -419,48 +499,53 @@ impl TrustedSidecarConfig {
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
         {
-            return false;
+            return Err("proxy.identity: image, UID, GID, or security context differs".into());
         }
         let Some(mounts) = proxy["volumeMounts"].as_array() else {
-            return false;
+            return Err("proxy.mounts: volume mounts missing".into());
         };
         if !mounts.iter().any(|mount| {
             mount["name"] == self.token_volume && mount["mountPath"] == self.token_mount_path
         }) {
-            return false;
+            return Err("token.mount: approved token mount missing".into());
         }
         if !mounts.iter().all(|mount| {
             mount["name"]
                 .as_str()
                 .is_some_and(|name| self.allowed_volumes.iter().any(|allowed| allowed == name))
         }) {
-            return false;
+            return Err("proxy.volumes: unapproved volume mount".into());
         }
-        containers
+        for container in containers
             .iter()
             .filter(|container| container["name"] != self.name)
-            .all(|container| {
-                // Injectors may add a validation init container using the same
-                // trusted image and identity, but it cannot mount private volumes.
-                let security = &container["securityContext"];
-                if (security["runAsUser"] == self.uid || security["runAsGroup"] == self.gid)
-                    && container["image"] != self.image
-                {
-                    return false;
-                }
-                ["volumeMounts", "volumeDevices"].into_iter().all(|field| {
-                    container[field]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .all(|mount| {
-                            mount["name"].as_str().is_some_and(|name| {
-                                !self.allowed_volumes.iter().any(|private| private == name)
-                                    || self.shared_volumes.iter().any(|public| public == name)
-                            })
+        {
+            let security = &container["securityContext"];
+            if (security["runAsUser"] == self.uid || security["runAsGroup"] == self.gid)
+                && container["image"] != self.image
+            {
+                return Err(
+                    "helper.identity: only the approved image may share proxy identity".into(),
+                );
+            }
+            if ["volumeMounts", "volumeDevices"].into_iter().any(|field| {
+                container[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|mount| {
+                        mount["name"].as_str().is_none_or(|name| {
+                            self.allowed_volumes.iter().any(|private| private == name)
+                                && !self.shared_volumes.iter().any(|public| public == name)
                         })
-                })
-            })
+                    })
+            }) {
+                return Err(
+                    "helper.private_volume: another container mounts a private proxy volume".into(),
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -563,7 +648,7 @@ mod tests {
     fn contract_rejects_credential_and_identity_bypasses() {
         let contract = contract();
         let original = pod();
-        assert!(contract.permits_value(&original));
+        assert!(contract.validate_value(&original).is_ok());
         for (pointer, replacement) in [
             (
                 "/spec/containers/0/volumeMounts",
@@ -573,10 +658,7 @@ mod tests {
                 "/spec/containers/0/volumeDevices",
                 json!([{"name":"proxy-socket","devicePath":"/stolen"}]),
             ),
-            (
-                "/spec/containers/0/securityContext",
-                json!({"runAsUser":1337}),
-            ),
+            ("/spec/containers/0/securityContext/runAsUser", json!(1337)),
             ("/spec/containers/1/image", json!("unapproved/proxy")),
             ("/spec/containers/1/securityContext/privileged", json!(true)),
             (
@@ -602,12 +684,28 @@ mod tests {
                 }
             }
             target[parts[parts.len() - 1]] = replacement;
-            assert!(!contract.permits_value(&changed), "accepted {pointer}");
+            let expected_rule = match pointer {
+                "/spec/containers/0/volumeMounts" | "/spec/containers/0/volumeDevices" => {
+                    "helper.private_volume"
+                }
+                "/spec/containers/0/securityContext/runAsUser" => "helper.identity",
+                "/spec/containers/1/image" => "proxy.image",
+                "/spec/containers/1/securityContext/privileged" => "container.capabilities",
+                "/spec/volumes/0/projected/sources/0/serviceAccountToken/audience" => {
+                    "token.audience"
+                }
+                "/spec/volumes/0/projected/sources/0/serviceAccountToken/expirationSeconds" => {
+                    "token.expiration"
+                }
+                _ => "pod.namespaces",
+            };
+            let error = contract.validate_value(&changed).unwrap_err();
+            assert!(error.starts_with(expected_rule), "{pointer}: {error}");
         }
         let mut public = original;
         public["spec"]["containers"][0]["volumeMounts"] =
             json!([{"name":"public-ca","mountPath":"/ca"}]);
-        assert!(contract.permits_value(&public));
+        assert!(contract.validate_value(&public).is_ok());
     }
 
     #[test]
@@ -621,7 +719,7 @@ mod tests {
             .unwrap();
         proxy["restartPolicy"] = json!("Always");
         native["spec"]["initContainers"] = json!([proxy]);
-        assert!(contract.permits_value(&native));
+        assert!(contract.validate_value(&native).is_ok());
         native["spec"]["initContainers"]
             .as_array_mut()
             .unwrap()
@@ -629,21 +727,132 @@ mod tests {
                 "name":"mesh-validation", "image":contract.image,
                 "securityContext":{"runAsUser":contract.uid,"runAsGroup":contract.gid,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}}
             }));
-        assert!(contract.permits_value(&native));
+        assert!(contract.validate_value(&native).is_ok());
         native["spec"]["initContainers"].as_array_mut().unwrap().push(json!({
             "name":"untrusted-init","volumeMounts":[{"name":"proxy-token","mountPath":"/stolen"}]
         }));
-        assert!(!contract.permits_value(&native));
+        assert!(contract.validate_value(&native).is_err());
         let mut duplicate = pod();
         let extra = duplicate["spec"]["volumes"][0].clone();
         duplicate["spec"]["volumes"]
             .as_array_mut()
             .unwrap()
             .push(extra);
-        assert!(!contract.permits_value(&duplicate));
+        assert!(contract.validate_value(&duplicate).is_err());
         let mut missing = pod();
         missing["spec"]["volumes"] = json!([]);
-        assert!(!contract.permits_value(&missing));
+        assert!(contract.validate_value(&missing).is_err());
+    }
+
+    #[test]
+    fn admission_errors_identify_the_failed_rule() {
+        for (pointer, replacement, rule) in [
+            (
+                "/spec/containers/1/image",
+                json!("other/proxy"),
+                "proxy.image",
+            ),
+            (
+                "/spec/containers/1/securityContext/runAsUser",
+                json!(1338),
+                "proxy.uid",
+            ),
+            (
+                "/spec/volumes/0/projected/sources/0/serviceAccountToken/audience",
+                json!("other"),
+                "token.audience",
+            ),
+            (
+                "/spec/volumes/0/projected/sources/0/serviceAccountToken/expirationSeconds",
+                json!(7200),
+                "token.expiration",
+            ),
+        ] {
+            let mut admitted = pod();
+            *admitted.pointer_mut(pointer).unwrap() = replacement;
+            let error = contract().validate_value(&admitted).unwrap_err();
+            assert!(error.starts_with(rule), "{pointer}: {error}");
+        }
+        let (expected, admitted) = supervisor_fixture();
+        let mut changed = serde_json::to_value(admitted).unwrap();
+        changed["spec"]["containers"][0]["command"] = json!(["unexpected"]);
+        let admitted = serde_json::from_value(changed).unwrap();
+        assert_eq!(
+            contract()
+                .validate_supervisor(&admitted, &expected)
+                .unwrap_err(),
+            "supervisor.native_field: command changed"
+        );
+    }
+
+    #[test]
+    fn injected_workload_containers_cannot_mount_native_storage_or_bootstrap_secrets() {
+        let protected = [
+            "openshell-runtime",
+            "openshell-runtime-state",
+            "openshell-sandbox-bootstrap",
+            "openshell-pod-identity",
+            "openshell-run",
+            "workspace",
+        ];
+        let contract = contract();
+        let mut original = pod();
+        let mut helper = original["spec"]["containers"][1].clone();
+        helper["name"] = json!("validation-helper");
+        helper["image"] = json!("other/capability-free-helper");
+        helper["securityContext"]["runAsUser"] = json!(2000);
+        helper["securityContext"]["runAsGroup"] = json!(2000);
+        helper.as_object_mut().unwrap().remove("volumeMounts");
+        original["spec"]["containers"]
+            .as_array_mut()
+            .unwrap()
+            .push(helper);
+        let check = |value: Value| {
+            let admitted = serde_json::from_value(value).unwrap();
+            contract.validate_workload_volumes(&admitted, &protected, "private-bootstrap")
+        };
+        assert!(check(original.clone()).is_ok());
+        for field in ["containers", "initContainers"] {
+            for volume in protected {
+                for mount_field in ["volumeMounts", "volumeDevices"] {
+                    let mut changed = original.clone();
+                    let mut helper = changed["spec"]["containers"]
+                        .as_array_mut()
+                        .unwrap()
+                        .pop()
+                        .unwrap();
+                    helper[mount_field] =
+                        json!([{"name":volume,"mountPath":"/stolen","devicePath":"/stolen"}]);
+                    if changed["spec"][field].is_null() {
+                        changed["spec"][field] = json!([]);
+                    }
+                    changed["spec"][field].as_array_mut().unwrap().push(helper);
+                    let error = check(changed).unwrap_err();
+                    assert!(
+                        error.starts_with("workload.private_volume"),
+                        "{field} {mount_field} {volume}: {error}"
+                    );
+                }
+            }
+        }
+        let mut changed = original.clone();
+        changed["spec"]["containers"][2]["envFrom"] =
+            json!([{"secretRef":{"name":"private-bootstrap"}}]);
+        assert!(
+            check(changed)
+                .unwrap_err()
+                .starts_with("workload.private_secret")
+        );
+        let mut changed = original;
+        changed["spec"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name":"alias","secret":{"secretName":"private-bootstrap"}}));
+        assert!(
+            check(changed)
+                .unwrap_err()
+                .starts_with("workload.private_secret")
+        );
     }
 
     #[test]
@@ -704,7 +913,7 @@ mod tests {
                 admitted["spec"][field] = json!([]);
             }
             admitted["spec"][field].as_array_mut().unwrap().push(helper);
-            assert!(contract.permits_value(&admitted));
+            assert!(contract.validate_value(&admitted).is_ok());
             let index = admitted["spec"][field].as_array().unwrap().len() - 1;
             for (key, value) in [
                 ("privileged", json!(true)),
@@ -718,14 +927,14 @@ mod tests {
                 let mut altered = admitted.clone();
                 altered["spec"][field][index]["securityContext"][key] = value;
                 assert!(
-                    !contract.permits_value(&altered),
+                    contract.validate_value(&altered).is_err(),
                     "accepted {field} helper with {key}"
                 );
             }
         }
         let mut userns = pod();
         userns["spec"]["hostUsers"] = json!(false);
-        assert!(!contract.permits_value(&userns));
+        assert!(contract.validate_value(&userns).is_err());
     }
 
     #[test]
@@ -833,9 +1042,9 @@ mod tests {
                 changed["spec"][field].as_array_mut().unwrap().push(proxy);
                 let admitted: Pod = serde_json::from_value(changed).unwrap();
                 let permitted = if supervisor {
-                    contract.permits_supervisor(&admitted, &expected)
+                    contract.validate_supervisor(&admitted, &expected).is_ok()
                 } else {
-                    contract.permits(&admitted)
+                    contract.validate_pod(&admitted).is_ok()
                 };
                 assert_eq!(
                     permitted, allowed,
@@ -849,7 +1058,7 @@ mod tests {
     fn supervisor_native_credentials_remain_private_and_unchanged() {
         let contract = contract();
         let (expected, admitted) = supervisor_fixture();
-        assert!(contract.permits_supervisor(&admitted, &expected));
+        assert!(contract.validate_supervisor(&admitted, &expected).is_ok());
         let original = serde_json::to_value(admitted).unwrap();
         for mutation in 0..10 {
             let mut changed = original.clone();
@@ -886,9 +1095,18 @@ mod tests {
                 _ => changed["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(1337),
             }
             let pod: Pod = serde_json::from_value(changed).unwrap();
+            let expected_rule = match mutation {
+                0 | 3 => "supervisor.credential_isolation",
+                1 | 2 => "supervisor.native_volumes",
+                4 => "supervisor.extra_volume",
+                5 => "supervisor.identity",
+                8 => "supervisor.exec_probe",
+                _ => "supervisor.native_field",
+            };
+            let error = contract.validate_supervisor(&pod, &expected).unwrap_err();
             assert!(
-                !contract.permits_supervisor(&pod, &expected),
-                "accepted supervisor mutation {mutation}"
+                error.starts_with(expected_rule),
+                "mutation {mutation}: {error}"
             );
         }
     }

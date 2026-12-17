@@ -6,6 +6,12 @@ This opt-in test uses testkit against an already prepared, disposable Kubernetes
 gateway. It creates one sandbox, verifies supervisor mediation and credential
 isolation, repeats the checks after stop/start, and cleans up its sandbox.
 Testkit does not install Istio or the gateway. This suite is not in the CI matrix.
+
+The probe records read-only observations for proxy management ports
+15000/15020/15021/15090. Shared-loopback management visibility and proxy
+availability are accepted exposure; configuration dumps are not saved, and
+shutdown or other mutating management requests are not executed. Forwarding
+bypass and credential-isolation checks remain mandatory.
 Deployment examples and the setup guide are maintained separately under
 [the Istio documentation work](https://github.com/ai-openshell/openshell/issues/6611).
 

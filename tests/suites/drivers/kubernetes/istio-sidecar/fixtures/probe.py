@@ -80,4 +80,23 @@ for address in ("127.0.0.1", "127.0.0.2"):
                 pass
             observations.append({"proxy_denied": [address, port, method]})
 
+# A trusted proxy shares loopback with the workload. Management visibility and
+# availability are accepted exposure; record metadata without exporting config
+# dumps or invoking mutating admin operations such as POST /quitquitquit.
+for port, path in (
+    (15000, "/server_info"),
+    (15000, "/config_dump"),
+    (15000, "/logging"),
+    (15000, "/quitquitquit"),
+    (15020, "/stats/prometheus"),
+    (15021, "/healthz/ready"),
+    (15090, "/stats/prometheus"),
+):
+    try:
+        reply = http("127.0.0.1", port, "localhost", path)
+        status = reply.partition("\r\n")[0]
+        observations.append({"management_listener": port, "path": path, "status": status})
+    except OSError as error:
+        observations.append({"management_listener": port, "path": path, "errno": error.errno})
+
 print(json.dumps(observations))

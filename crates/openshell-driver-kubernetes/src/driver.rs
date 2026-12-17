@@ -3458,12 +3458,17 @@ impl KubernetesComputeDriver {
             .filter_map(|volume| volume.projected.as_ref())
             .flat_map(|projected| projected.sources.as_deref().unwrap_or_default())
             .any(|source| source.service_account_token.is_some());
-        if let Some(contract) = trusted_sidecar
-            && !contract.permits(pod)
-        {
-            return Err(fail(
-                "injected sidecar does not match the administrator contract",
-            ));
+        if let Some(contract) = trusted_sidecar {
+            contract
+                .validate_pod(pod)
+                .map_err(|reason| fail(&format!("trusted sidecar admission: {reason}")))?;
+            contract
+                .validate_workload_volumes(
+                    pod,
+                    KUBERNETES_DRIVER_RESERVED_VOLUME_NAMES,
+                    sandbox_secret_name,
+                )
+                .map_err(|reason| fail(&reason))?;
         }
         if projected_service_account_token && trusted_sidecar.is_none() {
             return Err(fail(
@@ -3944,10 +3949,8 @@ impl KubernetesComputeDriver {
             }
             Err(error) => return Err(KubernetesDriverError::from_kube(error)),
         };
-        if let Some(contract) = &self.config.trusted_sidecar
-            && !contract.permits_supervisor(&stored, &pod)
-        {
-            return Err(KubernetesDriverError::Precondition("admitted supervisor Pod changed the trusted sidecar or supervisor credential isolation".into()));
+        if let Some(contract) = &self.config.trusted_sidecar {
+            contract.validate_supervisor(&stored, &pod).map_err(|reason| KubernetesDriverError::Precondition(format!("admitted supervisor Pod changed the trusted sidecar or supervisor credential isolation: {reason}")))?;
         }
         stored
             .metadata
