@@ -170,18 +170,38 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 
 A feature declares what it adds to an environment; the base's runtime decides how. It says nothing about which environments use it: whoever lists environments (core's `config.nix`, or another repository) picks the combinations.
 
-See the [OTLP feature](features/otlp/default.nix) for a complete container fixture.
+Choose one of two forms. A **universal feature** works on every base, including plain Ubuntu and Fedora:
 
-The fields (`applyFeature` in `apply-feature.nix` rejects any other):
+```nix
+{
+  name = "timezone";
+  files = [ { path = "etc/timezone"; content = "UTC\n"; } ];
+}
+```
+
+A **runtime-specific feature** provides a complete implementation for each supported runtime (`docker`, `podman`, or `k3s`). Share identical implementations with a Nix binding, as in [Keycloak](features/keycloak.nix):
+
+```nix
+let
+  local = { driverSettings.allow_driver_config = true; };
+in
+{
+  name = "allow-driver-config";
+  docker = local;
+  podman = local;
+}
+```
+
+tmachine selects exactly one implementation. This example fails on k3s and plain bases. Only `name` and runtime keys may appear at the top level in this form. There is no inheritance or merging between implementations. See [OTLP](features/otlp/default.nix) for a Podman-only container.
+
+Implementation fields go beside `name` for universal features or inside the selected runtime for runtime-specific features. `container` and `driverSettings` are only valid inside `docker` and `podman`.
 
 | Field | What it adds |
 |---|---|
-| `name` | Names the feature's layer, its image archive and its driver settings file |
 | `files`, `dirs`, `symlinks`, `units`, `nativeBuildInputs`, `extraBuild` | A file layer, on any runtime (`mkLayer`'s fields; `extraBuild` generates files at build time) |
 | `images` | `[ { path; src; zstd ? false; } ]` on the environment's inputs disk |
 | `container` | `{ name; image; ready; ports; env; volumes; args; }`: a Podman Quadlet container (rootful or rootless) or a Docker unit running `docker run`. `image` comes from `tmachineLib.image` and goes on the inputs disk; `ready` is a host command that succeeds once it's usable, which `tmachine-ready.target` waits for |
 | `driverSettings` | Gateway settings for the environment's compute driver, written under `[openshell.drivers.<docker\|podman>]` |
-| `runtimes` | The runtimes it runs on; elsewhere the environment fails, naming the feature and the runtime. `container` and `driverSettings` already need Docker or Podman |
 | `install` | `{ playbooks; inputs; vars; }`, run at install time, for things built from the commit under test (`middleware-http-hooks`) |
 
 1. Add `tests/tmachine/features/<feature>.nix`, or `features/<feature>/default.nix` with its config files and scripts beside it (read them with `builtins.readFile ./<file>`). It's a function of `{ pkgs, tmachineLib, muslTarget, ... }` returning the attrset (or a list of them, as `oidc` adds `keycloak`).

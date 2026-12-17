@@ -4,19 +4,20 @@
 { tmachineLib, ... }:
 {
   name = "ipv6";
-  runtimes = [ "k3s" ];
-  files = [
-    {
-      path = "usr/local/libexec/openshell-test/configure-k3s-ipv6.sh";
-      content = builtins.readFile ./configure-k3s-ipv6.sh;
-      mode = "0755";
-    }
-  ];
-  units = [
-    (tmachineLib.unit {
-      name = "tmachine-k3s-ipv6-config.service";
-      requiredBy = [ "k3s.service" ];
-      text = builtins.readFile ./tmachine-k3s-ipv6-config.service;
-    })
-  ];
+  k3s = {
+    files = [
+      {
+        path = "usr/local/libexec/openshell-test/configure-k3s-ipv6.sh";
+        content = builtins.readFile ./configure-k3s-ipv6.sh;
+        mode = "0755";
+      }
+    ];
+    units = [
+      (tmachineLib.unit {
+        name = "tmachine-k3s-ipv6-config.service";
+        requiredBy = [ "k3s.service" ];
+        text = builtins.readFile ./tmachine-k3s-ipv6-config.service;
+      })
+    ];
+  };
 }

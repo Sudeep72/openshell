@@ -9,37 +9,38 @@
 { tmachineLib, ... }:
 {
   name = "spiffe";
-  runtimes = [ "podman" ];
-  # Supervisors reach the Workload API over loopback TCP, which only the
-  # Podman driver accepts.
-  driverSettings.provider_spiffe_workload_api_socket = "tcp:127.0.0.1:17690";
-  dirs = [
-    {
-      path = "var/lib/openshell-test/spiffe";
-      uid = 1000;
-      gid = 1000;
-    }
-  ];
-  files = [
-    {
-      path = "usr/local/libexec/openshell-test/spiffe-workload-api";
-      src = "${../../fixtures/spiffe-workload-api.py}";
-      mode = "0755";
-    }
-    {
-      path = "etc/systemd/system/openshell-gateway.service.d/spiffe.conf";
-      content = "[Service]\nEnvironment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET=/var/lib/openshell-test/spiffe/gateway.sock\n";
-    }
-    (tmachineLib.testEnvFile "spiffe" {
-      OPENSHELL_TEST_SPIFFE_JWKS = "/var/lib/openshell-test/spiffe/jwks.json";
-    })
-  ];
-  units = [
-    (tmachineLib.unit {
-      name = "openshell-test-spiffe.service";
-      wantedBy = [ "multi-user.target" ];
-      requiredBy = [ "tmachine-ready.target" ];
-      text = builtins.readFile ./openshell-test-spiffe.service;
-    })
-  ];
+  podman = {
+    # Supervisors reach the Workload API over loopback TCP, which only the
+    # Podman driver accepts.
+    driverSettings.provider_spiffe_workload_api_socket = "tcp:127.0.0.1:17690";
+    dirs = [
+      {
+        path = "var/lib/openshell-test/spiffe";
+        uid = 1000;
+        gid = 1000;
+      }
+    ];
+    files = [
+      {
+        path = "usr/local/libexec/openshell-test/spiffe-workload-api";
+        src = "${../../fixtures/spiffe-workload-api.py}";
+        mode = "0755";
+      }
+      {
+        path = "etc/systemd/system/openshell-gateway.service.d/spiffe.conf";
+        content = "[Service]\nEnvironment=OPENSHELL_GATEWAY_SPIFFE_WORKLOAD_API_SOCKET=/var/lib/openshell-test/spiffe/gateway.sock\n";
+      }
+      (tmachineLib.testEnvFile "spiffe" {
+        OPENSHELL_TEST_SPIFFE_JWKS = "/var/lib/openshell-test/spiffe/jwks.json";
+      })
+    ];
+    units = [
+      (tmachineLib.unit {
+        name = "openshell-test-spiffe.service";
+        wantedBy = [ "multi-user.target" ];
+        requiredBy = [ "tmachine-ready.target" ];
+        text = builtins.readFile ./openshell-test-spiffe.service;
+      })
+    ];
+  };
 }

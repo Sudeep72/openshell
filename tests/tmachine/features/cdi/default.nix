@@ -47,55 +47,59 @@ let
     scenarios = lib.listToAttrs (map (s: lib.nameValuePair s.name s.expect) cdi.scenarios);
   };
 
+  local = {
+    driverSettings.allow_driver_config = true;
+    dirs = fixtureDirs;
+    files = fixtureFiles ++ [
+      {
+        path = "etc/cdi/openshell-tmachine-scenarios.yaml";
+        src = "${spec}";
+      }
+      {
+        path = lib.removePrefix "/" "${fixtureRoot}/scenarios.json";
+        content = scenariosJson + "\n";
+      }
+      {
+        # The host node the device-node scenario passes through.
+        path = "etc/tmpfiles.d/tmachine-cdi.conf";
+        content = "c /dev/tmachine-cdi-null 0666 root root - 1:3\n";
+      }
+      (tmachineLib.testEnvFile "cdi" {
+        OPENSHELL_TEST_CDI_SCENARIOS = "${fixtureRoot}/scenarios.json";
+      })
+    ];
+    units = [
+      (tmachineLib.unit {
+        name = "openshell-cdi-device.service";
+        requiredBy = [ "tmachine-ready.target" ];
+        text = builtins.readFile ./openshell-cdi-device.service;
+      })
+      (tmachineLib.unit {
+        name = "openshell-cdi-echo.service";
+        wantedBy = [ "multi-user.target" ];
+        requiredBy = [ "tmachine-ready.target" ];
+        text = ''
+          [Unit]
+          Description=OpenShell tmachine CDI echo socket fixture
+
+          [Service]
+          # The listener runs as container_t so containers may connect. A
+          # .socket unit can't do that: SELinux policy doesn't let systemd
+          # create a container_t socket.
+          SELinuxContext=system_u:system_r:container_t:s0
+          ExecStartPre=/bin/rm -f ${echoSocket}
+          ExecStart=/usr/bin/systemd-socket-activate --inetd --listen=${echoSocket} --accept /bin/cat
+          # Active only once the socket exists, and open to every user
+          # (systemd-socket-activate ignores UMask=).
+          ExecStartPost=/bin/sh -c 'until [ -S ${echoSocket} ]; do sleep 0.1; done; chmod 0666 ${echoSocket}'
+          Restart=always
+        '';
+      })
+    ];
+  };
 in
 {
   name = "cdi";
-  driverSettings.allow_driver_config = true;
-  dirs = fixtureDirs;
-  files = fixtureFiles ++ [
-    {
-      path = "etc/cdi/openshell-tmachine-scenarios.yaml";
-      src = "${spec}";
-    }
-    {
-      path = lib.removePrefix "/" "${fixtureRoot}/scenarios.json";
-      content = scenariosJson + "\n";
-    }
-    {
-      # The host node the device-node scenario passes through.
-      path = "etc/tmpfiles.d/tmachine-cdi.conf";
-      content = "c /dev/tmachine-cdi-null 0666 root root - 1:3\n";
-    }
-    (tmachineLib.testEnvFile "cdi" {
-      OPENSHELL_TEST_CDI_SCENARIOS = "${fixtureRoot}/scenarios.json";
-    })
-  ];
-  units = [
-    (tmachineLib.unit {
-      name = "openshell-cdi-device.service";
-      requiredBy = [ "tmachine-ready.target" ];
-      text = builtins.readFile ./openshell-cdi-device.service;
-    })
-    (tmachineLib.unit {
-      name = "openshell-cdi-echo.service";
-      wantedBy = [ "multi-user.target" ];
-      requiredBy = [ "tmachine-ready.target" ];
-      text = ''
-        [Unit]
-        Description=OpenShell tmachine CDI echo socket fixture
-
-        [Service]
-        # The listener runs as container_t so containers may connect. A
-        # .socket unit can't do that: SELinux policy doesn't let systemd
-        # create a container_t socket.
-        SELinuxContext=system_u:system_r:container_t:s0
-        ExecStartPre=/bin/rm -f ${echoSocket}
-        ExecStart=/usr/bin/systemd-socket-activate --inetd --listen=${echoSocket} --accept /bin/cat
-        # Active only once the socket exists, and open to every user
-        # (systemd-socket-activate ignores UMask=).
-        ExecStartPost=/bin/sh -c 'until [ -S ${echoSocket} ]; do sleep 0.1; done; chmod 0666 ${echoSocket}'
-        Restart=always
-      '';
-    })
-  ];
+  docker = local;
+  podman = local;
 }

@@ -5,19 +5,17 @@
 # ...), published to tests as OPENSHELL_TEST_PODMAN_USERNS.
 { tmachineLib, ... }:
 builtins.mapAttrs
-  (
-    mode: settings:
-    {
-      name = "podman-userns";
-      runtimes = [ "podman" ];
+  (mode: settings: {
+    name = "podman-userns";
+    podman = {
+      driverSettings = settings;
       files = [
         (tmachineLib.testEnvFile "podman-userns" {
           OPENSHELL_TEST_PODMAN_USERNS = mode;
         })
       ];
-    }
-    // (if settings == null then { } else { driverSettings = settings; })
-  )
+    };
+  })
   {
     default = null;
     auto.userns = "auto";

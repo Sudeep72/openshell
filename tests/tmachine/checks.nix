@@ -65,6 +65,19 @@ in
         lib.assertMsg (
           applies feature targets.${runtime} == supported
         ) "tmachine-layers: expected ${runtime} ${if supported then "to run" else "to reject"} the layer";
+      # Distinct hooks and images must come from exactly one implementation.
+      split = {
+        name = "split";
+        docker.install.vars.mode = "local";
+        k3s.images = [
+          {
+            path = "cluster";
+            src = ./checks.nix;
+          }
+        ];
+      };
+      local = layers.applyFeature split targets.docker;
+      cluster = layers.applyFeature split targets.k3s;
       # The library alone, as another repository uses it.
       consumer = library.mkEnvironment {
         name = "consumer";
@@ -95,6 +108,17 @@ in
     in
     assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
     assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
+    assert local.install.vars.mode == "local" && local.images == [ ];
+    assert cluster.install == null && cluster.images == split.k3s.images;
+    assert expect split "none" false;
+    assert expect (split // { files = [ ]; }) "docker" false;
+    assert expect (split // { podman.fiels = [ ]; }) "docker" false;
+    assert expect (consumerFile // { runtimes = [ "docker" ]; }) "docker" false;
+    assert expect (consumerFile // { driverSettings = { }; }) "docker" false;
+    assert expect {
+      name = "wrong-engine";
+      k3s.container = { };
+    } "k3s" false;
     assert expect features.keycloak "docker" true;
     assert expect features.keycloak "podman" true;
     assert expect features.keycloak "k3s" false;
