@@ -112,6 +112,21 @@ in
           consumerFile
         ];
       };
+      hooksAgree =
+        field: value:
+        (builtins.tryEval (
+          library.mkEnvironment {
+            name = "hook-test";
+            base = bases.ubuntu;
+            install.${field}.key = "first";
+            features = [
+              {
+                name = "hook";
+                install.${field}.key = value;
+              }
+            ];
+          }
+        )).success;
       duplicateImage =
         zstd:
         library.mkEnvironment {
@@ -135,6 +150,11 @@ in
     assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
     assert local.install.vars.mode == "local" && local.images == [ ];
     assert cluster.install == null && cluster.images == split.k3s.images;
+    assert hooksAgree "inputs" "first";
+    assert !(hooksAgree "inputs" "other");
+    assert !(hooksAgree "vars" "other");
+    assert expect features.config-push "k3s" false;
+    assert expect features.middleware-http-hooks "k3s" false;
     assert expect split "none" false;
     assert expect (split // { files = [ ]; }) "docker" false;
     assert expect (split // { podman.fiels = [ ]; }) "docker" false;

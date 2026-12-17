@@ -168,6 +168,10 @@ Expose its environments as `legacyPackages.<system>.tmachine-envs` (or the `envs
 - **One package-manager layer per environment:** a base that has one (`ubuntu-docker-rootful`, the Fedora Podman bases) can't take another. Building one with `mkPackageLayer` boots a VM inside the Nix build, so it needs KVM (or HVF on macOS) in the builder.
 - **Caching:** core's CI pushes core's bases and layers (for `x86_64-linux`) to the shared Cachix; inputs disks and container images aren't cached and come from their registries. Your own layers are built by your jobs, or by whichever Cachix you push to.
 
+The wrapper keeps a temporary Nix GC root for the selected environment through installation and the session. If you supply `--environment-dir`, keep its files available yourself.
+
+Environment and feature install hooks may share an input or variable name only when they declare the same value.
+
 ## Add a base
 
 For a different machine or cluster setup, follow `ubuntu-k3s` under `bases` in

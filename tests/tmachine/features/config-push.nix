@@ -5,7 +5,7 @@
 { tmachineLib, ... }:
 {
   name = "config-push";
-  files = [
+  docker.files = [
     (tmachineLib.gatewayOverrideFile "config-push" ''
       [openshell.gateway]
       config_delivery_mode = "push"

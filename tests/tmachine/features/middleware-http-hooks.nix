@@ -6,7 +6,7 @@
 { muslTarget, tmachineLib, ... }:
 {
   name = "middleware-http-hooks";
-  install = {
+  docker.install = {
     playbooks = [ "${tmachineLib.ansible}/playbooks/content-guard.yaml" ];
     inputs.content_guard_binary = "test-fixtures/${muslTarget}/supervisor-middleware-content-guard";
   };

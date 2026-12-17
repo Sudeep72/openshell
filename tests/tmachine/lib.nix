@@ -67,21 +67,34 @@ rec {
       ) [ ] (base.images or [ ] ++ lib.concatMap (a: a.images or [ ]) applied);
       inputs = if imageList == [ ] then null else mkInputsDisk imageList;
       hooks = lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied);
+      mergeHookValues =
+        field:
+        lib.zipAttrsWith (
+          key: values:
+          if lib.all (v: v == builtins.head values) values then
+            builtins.head values
+          else
+            throw "environment ${name}: conflicting install.${field}.${key}"
+        ) (map (hook: hook.${field} or { }) hooks);
       mergedInstall = {
         playbooks = lib.concatMap (hook: hook.playbooks or [ ]) hooks;
-        inputs = lib.foldl' (acc: hook: acc // hook.inputs or { }) { } hooks;
-        vars = lib.foldl' (acc: hook: acc // hook.vars or { }) { } hooks;
+        inputs = mergeHookValues "inputs";
+        vars = mergeHookValues "vars";
       };
     in
-    {
-      inherit name;
-      disk = assemble.mkBootFiles {
-        name = "tmachine-env-${name}";
-        inherit image inputs;
-        layers = base.layers ++ lib.concatMap (a: a.layers) applied;
-      };
-    }
-    // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; };
+    builtins.deepSeq mergedInstall.inputs (
+      builtins.deepSeq mergedInstall.vars (
+        {
+          inherit name;
+          disk = assemble.mkBootFiles {
+            name = "tmachine-env-${name}";
+            inherit image inputs;
+            layers = base.layers ++ lib.concatMap (a: a.layers) applied;
+          };
+        }
+        // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; }
+      )
+    );
 
   # A repository's tmachine: its config and the `tmachine` and
   # `openshell-test-runner` wrappers.
@@ -126,7 +139,7 @@ rec {
         text = ''
           root=$(git rev-parse --show-toplevel)
           # nix comes from PATH: the wrappers run under `nix run`.
-          exec nix build --no-link --print-out-paths "$root#${envsAttr}.$1"
+          exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
         '';
       };
 
