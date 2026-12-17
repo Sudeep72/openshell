@@ -63,6 +63,26 @@ let
         }
         // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
     };
+  serviceRouterInstaller =
+    name: shared:
+    k3sInstaller {
+      inherit name;
+      fixtures = [
+        "app-listener-tls"
+        "service-router-pki"
+      ];
+      values = [
+        "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
+      ]
+      ++ pkgs.lib.optional shared "${ansible}/playbooks/files/k3s-values-app-listener-shared.yaml"
+      ++ [
+        "${ansible}/playbooks/files/k3s-values-config-push.yaml"
+        "${ansible}/playbooks/files/k3s-values-service-router-envoy.yaml"
+      ];
+      tls = true;
+      inputs.openshell_service_router_envoy_image = "images/openshell-service-router-envoy-tmachine.tar";
+      testEnv.OPENSHELL_TEST_APP_LISTENER_CA = "/etc/openshell-test/app-listener-ca.crt";
+    };
   chartValues = file: "${../../deploy/helm/openshell/ci}/${file}";
   # A k3s installer for the app-listener suites
   # (tests/suites/drivers/kubernetes/app-listener*): the listener's TLS
@@ -281,6 +301,8 @@ in
     topology = "shared";
     values = [ "${ansible}/playbooks/files/k3s-values-config-push.yaml" ];
   })
+  (serviceRouterInstaller "k3s-service-router-envoy" true)
+  (serviceRouterInstaller "k3s-service-router-envoy-dedicated" false)
   (appListenerInstaller {
     name = "k3s-app-listener-disabled";
     topology = "dedicated";
