@@ -209,7 +209,6 @@ let
     distro: extra:
     mkLayer {
       name = "boot-${distro}";
-      inherit distro;
       inherit (common) nativeBuildInputs extraBuild dirs;
       files = common.files ++ extra.files;
       units = common.units ++ extra.units or [ ];

@@ -3,6 +3,7 @@
 {
   pkgs,
   layers,
+  assemble,
   library,
   bases,
   features,
@@ -24,30 +25,54 @@ let
   };
 in
 {
-  # Evaluation-only checks of the layer model (flake check tmachine-layers):
+  # Checks of the layer model (flake check tmachine-layers):
   # features run where they say and throw elsewhere, and an environment
   # composed only through the exported library evaluates.
   tmachine-layers =
     let
       lib = pkgs.lib;
+      private = layers.mkLayer {
+        name = "private";
+        dirs = [
+          {
+            path = "opt/private";
+            mode = "0700";
+          }
+          { path = "opt/override"; }
+        ];
+      };
+      child = layers.mkLayer {
+        name = "child";
+        dirs = [
+          (
+            {
+              path = "opt/override";
+              mode = "0710";
+            }
+            // layers.containerFile
+          )
+        ];
+        files = [
+          {
+            path = "opt/private/added";
+            content = "ok";
+          }
+        ];
+      };
       targets = {
         docker = {
-          distro = "ubuntu";
           runtime = "docker";
           rootless = false;
         };
         podman = {
-          distro = "fedora";
           runtime = "podman";
           rootless = true;
         };
         k3s = {
-          distro = "ubuntu";
           runtime = "k3s";
           rootless = false;
         };
         none = {
-          distro = "fedora";
           runtime = null;
           rootless = false;
         };
@@ -136,12 +161,39 @@ in
     assert expect features.cdi "k3s" false;
     assert expect features.driver-config "podman" true;
     assert expect {
+      name = "my_driver";
+      docker.driverSettings = { };
+    } "docker" false;
+    assert expect {
       name = "typo";
       contianer = { };
     } "docker" false;
-    pkgs.writeText "tmachine-layers-check" ''
-      consumer environment: ${builtins.unsafeDiscardStringContext consumer.disk.drvPath}
-    '';
+    pkgs.runCommand "tmachine-layers-check"
+      {
+        nativeBuildInputs = [
+          pkgs.libarchive
+          pkgs.gnutar
+          pkgs.python3
+        ];
+      }
+      ''
+        echo etc > dirs
+        ${assemble.archive "dirs" [
+          private
+          child
+        ]}
+        mkdir -m 0711 etc
+        tar -xpf layers.tar
+        test "$(stat -c %a etc)" = 711
+        test "$(stat -c %a opt)" = 755
+        test "$(cat opt/private/added)" = ok
+        test "$(stat -c %a opt/private)" = 700
+        test "$(stat -c %a opt/override)" = 710
+        rules=etc/tmpfiles.d/90-tmachine-layers.conf
+        grep -q '^z /opt ' "$rules"
+        if grep -q '^z /opt/override ' "$rules"; then exit 1; fi
+        echo "consumer environment: ${builtins.unsafeDiscardStringContext consumer.disk.drvPath}" > "$out"
+      '';
 
   # Evaluates a flake-parts consumer of flakeModules.tmachine: core's
   # base and features by name, its own feature, and the outputs the

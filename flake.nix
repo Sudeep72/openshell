@@ -221,8 +221,7 @@
         # another repository").
         lib.tmachine = testMachines.lib;
 
-        checks = testMachines.checks { inherit flake-parts system tmachineModule; } // {
-        };
+        checks = testMachines.checks { inherit flake-parts system tmachineModule; };
 
         devShells = {
           default = pkgs.mkShellNoCC commonDevShell;

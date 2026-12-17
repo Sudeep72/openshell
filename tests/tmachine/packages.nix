@@ -4,7 +4,7 @@
 # package manager (dpkg or rpm), with their maintainer scripts, so the
 # package database lists them. One is built in a VM inside the Nix build
 # (run-in-vm.nix), against the distro base plus its boot layers
-# (`layers.bootLayers.<distro>`), and must sit directly on them: an
+# (`layers.boot.<distro>`), and must sit directly on them: an
 # environment has at most one, right after its boot layers, because package
 # databases don't stack across layers.
 #
@@ -41,7 +41,6 @@ let
     let
       builder = layers.mkLayer {
         name = "package-builder-${name}";
-        inherit distro;
         dirs = [ { path = "var/tmp/tmachine-packages"; } ];
         files = [
           {
@@ -83,10 +82,13 @@ let
           })
         ];
       };
-      disk = assemble.mkEnvironment {
+      disk = assemble.mkBootFiles {
         name = "tmachine-package-builder-${name}";
         image = images.${distro};
-        layers = layers.bootLayers.${distro} ++ [ builder ];
+        layers = [
+          layers.boot.${distro}
+          builder
+        ];
       };
     in
     runInVm {

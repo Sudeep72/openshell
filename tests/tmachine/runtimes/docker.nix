@@ -55,7 +55,6 @@
   # containerd, docker.socket and docker.service.
   baseDocker = mkLayer {
     name = "base-docker";
-    distro = "ubuntu";
     files = [
       {
         path = "usr/lib/sysusers.d/tmachine-docker.conf";

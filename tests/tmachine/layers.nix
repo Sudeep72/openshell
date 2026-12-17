@@ -7,7 +7,6 @@
 {
   pkgs,
   guestInputs,
-  images,
 }:
 
 let
@@ -38,24 +37,6 @@ let
         }) requiredBy;
     };
 
-  # Directories an archive creates, one per line (sorted, C collation).
-  listDirs =
-    name: archive:
-    pkgs.runCommand "tmachine-dirs-${name}.txt"
-      {
-        nativeBuildInputs = [
-          pkgs.python3
-          pkgs.zstd
-        ];
-      }
-      ''
-        zstd -dcf "${archive}" | python3 ${./scripts/list-dirs.py} | LC_ALL=C sort -u > "$out"
-      '';
-
-  distroDirs = {
-    ubuntu = "${images.ubuntu}/dirs";
-    fedora = "${images.fedora}/dirs";
-  };
   # Owner-1000 directories from home/tmachine down to `path`, for dirs.
   homeDirs =
     path:
@@ -68,12 +49,9 @@ let
       gid = 1000;
     }) (lib.length parts);
 
-  # Boot sees only the distro archive. Later layers also see boot's directories.
-  buildLayer =
-    extraDirs:
+  mkLayer =
     {
       name,
-      distro,
       files ? [ ],
       dirs ? [ ],
       symlinks ? [ ],
@@ -99,13 +77,8 @@ let
       }
       ''
         ${extraBuild}
-        python3 ${./scripts/build-layer.py} --name "${name}" --spec "${specFile}" --output "$out" \
-          --existing-dirs ${
-            lib.escapeShellArgs (map toString ([ distroDirs.${distro} ] ++ extraDirs distro))
-          }
+        python3 ${./scripts/build-layer.py} --spec "${specFile}" --output "$out"
       '';
-
-  mkLayer = buildLayer (distro: [ (listDirs "boot-${distro}" boot.${distro}) ]);
 
   # A read-only ext4 inputs disk holding `images`, a list of
   # `{ path; src; zstd ? false; }`: `src` copied (or zstd-compressed) to `path`
@@ -179,7 +152,7 @@ let
       unit
       testEnvFile
       ;
-    mkLayer = buildLayer (_: [ ]);
+    inherit mkLayer;
   };
   docker = import ./runtimes/docker.nix {
     inherit
@@ -219,7 +192,7 @@ in
     testEnvFile
     unit
     ;
-  bootLayers = lib.mapAttrs (_: layer: [ layer ]) boot;
+  inherit boot;
   inherit (podman) basePodmanRootful basePodmanRootless;
   inherit (k3s) baseK3s k3sImages;
   inherit (docker) baseDocker;
