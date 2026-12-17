@@ -269,7 +269,27 @@ in
           features.oidc
         ];
       };
+      duplicateImage =
+        zstd:
+        library.mkEnvironment {
+          name = "duplicate-image";
+          base = bases.ubuntu // {
+            images = [
+              {
+                path = "fixture";
+                src = ./checks.nix;
+              }
+              {
+                path = "fixture";
+                src = ./checks.nix;
+                inherit zstd;
+              }
+            ];
+          };
+        };
     in
+    assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
+    assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
     assert lib.assertMsg (failures == [ ]) "tmachine-layers:\n${lib.concatStringsSep "\n" failures}";
     # k3s imports the container image of a fixture that runs there.
     assert lib.assertMsg (

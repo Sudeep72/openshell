@@ -159,9 +159,18 @@ let
             echo "SELinux is $mode, not Enforcing" >&2
             exit 1
           fi
-          # ausearch exits 0 only when it finds a record.
-          if ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot; then
-            echo "SELinux denied access since boot (above)" >&2
+          if ! systemctl is-active --quiet auditd.service || ! test -r /var/log/audit/audit.log; then
+            echo "Cannot check SELinux denials: auditd or its log is unavailable" >&2
+            exit 1
+          fi
+          # ausearch also returns 1 on errors. Accept only its explicit no-match result.
+          result=$(LC_ALL=C ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1)
+          status=$?
+          if [ "$status" = 0 ]; then
+            echo "SELinux denied access since boot: $result" >&2
+            exit 1
+          elif [ "$status" != 1 ] || [ "$result" != "<no matches>" ]; then
+            echo "ausearch failed ($status): $result" >&2
             exit 1
           fi
           echo "SELinux is Enforcing with no denials since boot"
