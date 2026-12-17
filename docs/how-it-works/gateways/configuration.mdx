@@ -2044,6 +2044,7 @@ Private mounts in another container, extra token projections, shared process
 namespaces, and ephemeral containers fail workload admission. Injected containers
 also cannot mount driver-owned workload storage or reference the workload's
 bootstrap Secret, including through a second volume or an environment reference.
+Alternative volume names cannot alias a native PVC or reuse a protected CSI driver.
 This contract approves one credential-bearing proxy; it is not a container-image
 allowlist for all other injected helpers. Helpers remain subject to the identity,
 capability, and private-volume restrictions. Kubernetes
