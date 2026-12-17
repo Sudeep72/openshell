@@ -58,7 +58,11 @@ pub(super) struct QemuVm {
 }
 
 impl QemuVm {
-    pub(super) async fn start(env_disk: &EnvironmentDisk, image: &QemuImage) -> Result<Self> {
+    pub(super) async fn start(
+        env_disk: &EnvironmentDisk,
+        image: &QemuImage,
+        first_boot: bool,
+    ) -> Result<Self> {
         let port = ssh_port();
         // QEMU reports a taken port only by exiting, and Ansible would then
         // provision whatever VM already holds the port. The check can race
@@ -76,11 +80,17 @@ impl QemuVm {
             "QMP socket path is too long: {} (set TMPDIR to a shorter path)",
             qmp_socket.display()
         );
-        let child = command(env_disk, image, &qmp_socket, port)
+        let child = command(env_disk, image, &qmp_socket, port, first_boot)
+            .stdout(std::fs::File::create(runtime_dir.path().join("console"))?)
             .spawn()
             .context("start QEMU")?;
 
         Ok(Self { child, runtime_dir })
+    }
+
+    pub(super) fn console_tail(&self) -> String {
+        let bytes = std::fs::read(self.runtime_dir.path().join("console")).unwrap_or_default();
+        String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(4096)..]).into_owned()
     }
 
     /// The exit status, if QEMU has already exited.
@@ -166,6 +176,7 @@ fn command(
     image: &QemuImage,
     qmp_socket: &Path,
     ssh_port: u16,
+    first_boot: bool,
 ) -> Command {
     let qemu = if cfg!(target_arch = "aarch64") {
         "qemu-system-aarch64"
@@ -187,7 +198,13 @@ fn command(
     } else {
         "ttyS0"
     };
-    let append = format!("root=/dev/vda rw console={console}");
+    let mut append = format!("root=/dev/vda rw console={console}");
+    let layers = env_disk.layers.as_ref().filter(|_| first_boot);
+    if let Some(digest) = layers {
+        append.push_str(&format!(
+            " panic=1 init=/usr/local/sbin/tmachine-init tmachine.layers={digest}"
+        ));
+    }
 
     let mut command = Command::new(qemu);
 
@@ -235,7 +252,18 @@ fn command(
             .arg("virtio-blk-pci,drive=inputs");
     }
 
+    if layers.is_some() {
+        command
+            .arg("-drive")
+            .arg(format!(
+                "id=layers,file={},format=raw,readonly=on,if=none",
+                env_disk.path().join("layers.tar").display()
+            ))
+            .arg("-device")
+            .arg("virtio-blk-pci,drive=layers,serial=tmachine-layers");
+    }
     command
+        .arg("-no-reboot")
         .arg("-device")
         .arg("virtio-rng-pci")
         // A unique local IPv6 prefix instead of user networking's default
@@ -249,10 +277,7 @@ fn command(
         .arg("-device")
         .arg("virtio-net-pci,netdev=net0");
 
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.stdin(Stdio::null()).stderr(Stdio::inherit());
     // Dropping the handle stops QEMU; the parent-death signal covers the
     // cases where no destructor runs.
     command.kill_on_drop(true);

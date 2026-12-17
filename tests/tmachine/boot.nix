@@ -11,6 +11,7 @@ let
   inputsMountScript = ''
     #!/bin/sh
     set -eu
+    if [ "$(cat /sys/block/vdb/serial)" = tmachine-layers ]; then exit 0; fi
     mkdir -p /mnt/tmachine-inputs
     if ! mountpoint -q /mnt/tmachine-inputs; then
       if [ -d /sys/fs/selinux ]; then

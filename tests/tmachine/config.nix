@@ -14,7 +14,12 @@ let
   gnuTarget = toolchains.${if isAarch64 then "aarch64-gnu" else "x86_64-gnu"}.target;
   muslTarget = toolchains.${if isAarch64 then "aarch64-musl" else "x86_64-musl"}.target;
   images = import ./images.nix {
-    inherit pkgs qemuPkgs firmwarePkgs;
+    inherit
+      pkgs
+      qemuPkgs
+      firmwarePkgs
+      assemble
+      ;
   };
   guestInputs = import ./guest-inputs.nix {
     inherit pkgs isAarch64;
