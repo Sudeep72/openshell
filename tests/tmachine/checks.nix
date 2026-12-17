@@ -128,7 +128,15 @@ in
       hooksAgree =
         field: value:
         (builtins.tryEval (withHooks { ${field}.key = "first"; } { ${field}.key = value; })).success;
-      shared = withHooks { inputs.file = ./checks.nix; } { inputs.file = "${./checks.nix}"; };
+      fixture = "${./checks.nix}";
+      plain = builtins.unsafeDiscardStringContext fixture;
+      sharesFixture =
+        first: second:
+        let
+          shared = withHooks { inputs.file = first; } { inputs.file = second; };
+          file = shared.install.inputs.file;
+        in
+        file == fixture && builtins.getContext file == builtins.getContext fixture;
       words =
         rootless:
         builtins.head
@@ -179,7 +187,9 @@ in
       "fixture/"
     ];
     assert !(builtins.tryEval (withHooks { } { playbook = [ ]; })).success;
-    assert builtins.toJSON shared.install.inputs.file == builtins.toJSON "${./checks.nix}";
+    assert sharesFixture ./checks.nix fixture;
+    assert sharesFixture plain ./checks.nix;
+    assert sharesFixture ./checks.nix plain;
     assert expect (
       consumerFile
       // {

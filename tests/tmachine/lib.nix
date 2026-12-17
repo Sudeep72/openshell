@@ -96,12 +96,17 @@ rec {
         field:
         lib.zipAttrsWith (
           key: values:
-          if
-            lib.all (v: builtins.toJSON v == builtins.toJSON (builtins.head values)) (builtins.tail values)
-          then
-            builtins.head values
-          else
+          let
+            first = builtins.head values;
+            rest = builtins.tail values;
+          in
+          if !lib.all (v: builtins.toJSON v == builtins.toJSON first) rest then
             throw "environment ${name}: conflicting install.${field}.${key}"
+          else if field == "inputs" && rest != [ ] then
+            # Equal filenames can carry different Nix store dependencies.
+            lib.foldl' (path: v: builtins.appendContext path (builtins.getContext "${v}")) "${first}" rest
+          else
+            first
         ) (map (hook: hook.${field} or { }) hooks);
       mergedInstall = {
         playbooks = lib.concatMap (hook: hook.playbooks or [ ]) hooks;
