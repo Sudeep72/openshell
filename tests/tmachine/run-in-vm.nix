@@ -93,8 +93,7 @@ pkgs.runCommand name
       qemu
       pkgs.e2fsprogs
       pkgs.zstd
-    ]
-    ++ pkgs.lib.optional (kernelBoot == null) pkgs.python3;
+    ];
     requiredSystemFeatures = [ (if isDarwin then "apple-virt" else "kvm") ];
   }
   ''
@@ -120,7 +119,7 @@ pkgs.runCommand name
       pkgs.lib.optionalString (timeout != null) "timeout ${toString timeout} "
     }${qemuBinary} ${pkgs.lib.escapeShellArgs args} \
       ${pkgs.lib.optionalString (kernelBoot != null)
-        ''-append "root=/dev/vda rw console=${console} init=/usr/local/sbin/tmachine-init tmachine.layers=$digest"''
+        ''-append "$(cat ${kernelBoot}/root-args) rw console=${console} init=/usr/local/sbin/tmachine-init tmachine.layers=$digest"''
       }
 
     debugfs -R "dump /DONE DONE" out.ext4

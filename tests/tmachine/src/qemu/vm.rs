@@ -198,7 +198,7 @@ fn command(
     } else {
         "ttyS0"
     };
-    let mut append = format!("root=/dev/vda rw console={console}");
+    let mut append = format!("{} rw console={console}", env_disk.root_args.trim());
     let layers = env_disk.layers.as_ref().filter(|_| first_boot);
     if let Some(digest) = layers {
         append.push_str(&format!(

@@ -18,7 +18,6 @@ let
       pkgs
       qemuPkgs
       firmwarePkgs
-      assemble
       ;
   };
   guestInputs = import ./guest-inputs.nix {
@@ -27,7 +26,7 @@ let
   # Headless QEMU (no GUI, audio or USB redirection): about half the
   # download of the default build, and cached by cache.nixos.org.
   qemu = qemuPkgs.qemu_test;
-  assemble = import ./assemble.nix { inherit pkgs qemu; };
+  assemble = import ./assemble.nix { inherit pkgs; };
   layers = import ./layers.nix {
     inherit pkgs guestInputs images;
   };
@@ -229,7 +228,6 @@ in
   inherit (core) config environments;
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
-  assembleCheck = assemble.check;
   checks = import ./checks.nix {
     inherit
       pkgs

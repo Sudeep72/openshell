@@ -51,10 +51,6 @@ let
     ];
     files = [
       {
-        path = "etc/fstab";
-        content = "/dev/vda / ext4 defaults,discard 0 1\n";
-      }
-      {
         path = "etc/cloud/cloud-init.disabled";
         content = "";
       }
