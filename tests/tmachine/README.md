@@ -8,13 +8,13 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 
 | Disk | What's on it | Built by | Cached where |
 |---|---|---|---|
-| **Base** | Normalized distro filesystem and first-boot script | Nix, once per distro | Cachix |
+| **Base** | Native distro filesystem and first-boot script | Nix, once per distro | Cachix |
 | **Install** | Boot, package, runtime and feature layers plus OpenShell | First boot and Ansible | `~/.cache/tmachine/disks/install/` |
 | **Session** | Whatever the tests write | The test run | Nowhere: discarded after each run |
 
 ### 1. The pieces: Nix-built, mostly shared through Cachix
 
-- **Distro bases (`images.nix`).** A Nix build boots the official Ubuntu 24.04 and Fedora 44 cloud images once in QEMU and saves the kernel, an initrd (regenerated with `dracut` on Fedora) and the root filesystem as a compressed `rootfs.qcow2` with a 16 GiB ext4 filesystem. Normalization preserves SELinux labels, file capabilities and the package database.
+- **Distro bases (`images.nix`).** A Nix build boots each pinned Ubuntu 24.04 or Fedora 44 cloud image once to provision the test user and first-boot script. After shutdown, `qemu-img convert` flattens the writable overlay into a standalone compressed qcow2. The original partitions, filesystem metadata and package database stay intact. Direct boots use the distro kernel and initrd with the root UUID and, on Fedora, the Btrfs root subvolume.
 - **Pinned inputs.** Everything is pinned by hash. `guest-inputs.nix` holds what core's boot and k3s layers use (`cargo-nextest`, k3s and its images, Helm, the Agent Sandbox, OpenBao and SPIRE fixtures); the Docker debs and Fedora RPMs are in `packages.nix`, and each feature's images are in its own file.
 - **File layers (`layers.nix`, `boot.nix`, `runtimes/`, `features/`).** Small `.tar.zst` archives of files written by `scripts/build-layer.py`: one boot layer per distro, one per container runtime's configuration (Docker, k3s, rootful or rootless Podman), and one per feature (CDI, Keycloak, OTLP, SPIFFE, corporate proxy, ...). Every file layer adds a `tmpfiles.d` rule so Fedora relabels its files for SELinux at boot, and each runtime layer writes `/etc/ansible/facts.d/tmachine.fact` naming the container runtime and its socket for the installers.
 - **Package-manager layers (`mkPackageLayer` in `packages.nix`).** Pinned packages installed by the distro's own package manager, so their scripts run and the package database lists them: `ubuntuDocker` (Docker's debs) and `fedora` (`git-core`, which the tests run, and the SPIFFE feature's Python libraries). A Nix build (`run-in-vm.nix`, shared with base extraction) boots the base and boot layers in QEMU; a oneshot unit (`scripts/package-layer.sh`) chroots into an overlay of the root, runs `dpkg -i` or `rpm -U` offline (with `policy-rc.d` on Ubuntu, so services don't start), and saves the overlay's upper directory, the files the install wrote, as the layer. Package databases don't stack, so an environment has at most one, directly after its boot layers. The build fails if the install deletes a file from below, which layers can't express. It reruns only when the base or the packages change.
@@ -24,7 +24,7 @@ A test VM uses a read-only distro disk and up to two writable qcow2 overlays:
 
 An environment is a base plus a list of layers, such as `fedora-podman-rootless-keycloak`. The plain `ubuntu` and `fedora` environments are the stock distro and the boot layers only, with no runtime or other packages, for testing that installing OpenShell's packages pulls in their dependencies (the stock Fedora image ships Podman). `config.nix` makes each one a derivation, `tmachine-envs.<name>`, which:
 
-1. links the cached distro disk, kernel, initrd and optional inputs disk;
+1. links the cached distro disk, kernel, initrd, root arguments and optional inputs disk;
 2. combines the selected file layers in order into `layers.tar` using `bsdtar`;
 3. records SHA-256 digests of these files in `identity`, reusing the distro digests.
 
@@ -65,8 +65,8 @@ A `Build tmachine` job compiles `tmachine` and `openshell-test-runner-prebuilt` 
 
 - **Packages go in package-manager layers, everything else in file layers.** Distro packages are always installed by `dpkg`/`rpm`, never unpacked into a file layer, so their scripts run and the package database is accurate. Package managers rewrite whole shared files (the package database, `/etc/group`), so a package-manager layer is valid only on the exact base and boot layers it was built on, and an environment can have only one; a feature that needs a package adds it to its distro's package-manager layer. File layers must not replace those shared files.
 - **Two ways to build a layer.** File layers don't depend on what's below them beyond the directory lists, so `build-layer.py` writes each tar with Python's `tarfile`: rootless, deterministic, the same on Linux and macOS, never unpacking onto macOS's case-insensitive filesystem. `dockerTools` and nix2container only package Nix store paths, not files on top of a foreign distro root. Package-manager layers need the real tools and the real parent root, so they are built the way Docker and buildah build a layer: run the step in an overlay on the parent and keep the upper directory, here in a VM inside the Nix build.
-- **Directories below a layer.** Extracting a tar archive resets the mode and owner of a directory a later layer repeats (Fedora's `usr/bin` is 0555), so a layer emits only directories missing below it. `scripts/list-dirs.py` lists directories and symlinks from the target distro's base archive and, for later layers, its boot archive. Building one distro never requires the other. Missing parents are root-owned 0755; declare others, such as `layers.homeDirs` for `home/tmachine/...`, in `dirs`. Layers also rewrite usrmerge paths (`bin/`, `sbin/`, `lib/`, `lib64/` to `usr/...`), since the stream can't follow the base's symlinks.
-- **SELinux labels and other xattrs.** `mkfs.ext4 -d` applies `security.capability` but drops other extended attributes, so `scripts/collect-xattrs.py` collects them from the tar stream (later layers win: a repeated directory merges its attributes, any other entry replaces them) and `debugfs` applies them. That covers `security.selinux` and binary values such as POSIX ACLs, which e2fsprogs stores in ext4's on-disk format. The flake check `checks.<system>.tmachine-assemble` assembles a small two-layer stack and verifies contents, owners and attributes. Upper-layer files get labels at boot from each layer's `etc/tmpfiles.d/90-tmachine-<name>.conf` (`z` rules), except paths a layer labels itself, such as `container_file_t` fixture files (`layers.containerFile`).
+- **Directories below a layer.** Extracting a tar archive resets the mode and owner of a directory a later layer repeats (Fedora's `usr/bin` is 0555), so a layer emits only directories missing below it. The cloud VM inventories directories and symlinks with `find`. `scripts/list-dirs.py` adds those in the boot archive for later layers. Building one distro never requires the other. Missing parents are root-owned 0755; declare others, such as `layers.homeDirs` for `home/tmachine/...`, in `dirs`. Layers also rewrite usrmerge paths (`bin/`, `sbin/`, `lib/`, `lib64/` to `usr/...`), since the stream can't follow the base's symlinks.
+- **SELinux labels and other xattrs.** First boot mounts any separate `/home` and `/var` subvolumes before extracting the archive with GNU tar, preserving numeric owners, file capabilities and extended attributes. Upper-layer files get labels at boot from each layer's `etc/tmpfiles.d/90-tmachine-<name>.conf` (`z` rules), except paths a layer labels itself, such as `container_file_t` fixture files (`layers.containerFile`).
 
 ## Reproducibility
 
@@ -76,8 +76,8 @@ Every input is pinned by hash and every build runs offline, so the same commit a
 |---|---|
 | Fetched inputs (cloud images, debs, RPMs, container images, binaries) | Yes: fixed-output derivations, checked against their pinned hash |
 | File layers (`build-layer.py`) | Yes, except layers that generate keys at build time (the additional-CA and corporate-proxy features' CAs) |
-| Normalization test disk and inputs disks | Yes: fixed ext4 UUID, hash seed and time. Branch Checks rebuilds a test disk with `nix build --rebuild` |
-| Distro bases (`images.nix`) | No: extraction boots the cloud image in a VM, and Fedora's initrd is regenerated by dracut |
+| Inputs disks | Yes: fixed ext4 UUID, hash seed and time |
+| Distro bases (`images.nix`) | No: the initial cloud boot writes timestamps and machine-specific state |
 | Package-manager layers (`packages.nix`) | No: the package databases record install times, and the layer tar records the build's file times |
 
 The differences are bookkeeping, not contents: two builds of the Fedora package-manager layer differ only in file times and `rpmdb.sqlite`. CI downloads one copy of each piece from Cachix, so every job sees the same bytes; a local rebuild can differ from it.
@@ -88,7 +88,7 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 
 | Path | Purpose |
 |---|---|
-| `images.nix` | One-time upstream Ubuntu 24.04 / Fedora 44 Cloud extraction into `{vmlinuz, initrd, rootfs.qcow2, dirs, identity}` |
+| `images.nix` | One-time upstream Ubuntu 24.04 / Fedora 44 Cloud initialization into `{vmlinuz, initrd, root-args, rootfs.qcow2, dirs, identity}` |
 | `guest-inputs.nix` | Pinned guest artifacts for core's boot and k3s layers (`cargo-nextest`, `k3s`, `helm`, fixture charts and container images) |
 | `packages.nix` | `mkPackageLayer`, and the Docker and Fedora package-manager layers with their pinned packages |
 | `run-in-vm.nix` | Runs a VM inside a Nix build and collects its output (base extraction, package-manager layers) |
@@ -102,9 +102,9 @@ Nothing relies on byte-identical outputs: an environment records a digest of its
 | `config.nix` | Core's use of the library: bases, which features core builds environments for on which bases (`featureBases`), testsuites, and core's `tmachine` / `openshell-test-runner` wrappers |
 | `installers.nix` | Core's installers: `none`, `binaries`, and the `k3s*` variants (`k3sInstaller`) |
 | `checks.nix` | The `tmachine-layers` and `tmachine-flake-module` flake checks |
-| `assemble.nix` | Normalizes the distro, packages first-boot layers and defines the `tmachine-assemble` check |
+| `assemble.nix` | Packages the selected layers with links to the distro and inputs disks |
 | `artifacts.nix` | `nix run .#build-artifacts`: builds the installers' inputs into `artifacts/` |
-| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `collect-xattrs.py` (xattrs for `debugfs`), `assemble-test-layers.py` (the check's layers), `package-layer.sh` and `check-no-deletions.py` (package-manager layers) |
+| `scripts/` | `build-layer.py` (PAX tar layer builder), `list-dirs.py` (directories below a layer), `layer-init.sh` (first-boot extraction), `package-layer.sh` and `check-no-deletions.py` (package-manager layers) |
 | `fixtures/` | Guest helper scripts shared by features (`corporate-proxy.py`, `spiffe-workload-api.py`, `operator-client-cert.sh`) |
 | `src/` | Rust `tmachine` crate: QEMU lifecycle, `Session` API, and the installer and testsuite Ansible runner |
 | `ansible/` | Installers (`openshell*.yaml`, `gateway.yaml`, `k3s-*.yaml`, `content-guard.yaml`) and the `boot.yaml` and `shell.yaml` testsuites |

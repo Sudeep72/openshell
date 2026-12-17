@@ -19,12 +19,13 @@ pub const RESOLVE_ENVIRONMENT: &str = "TMACHINE_RESOLVE_ENVIRONMENT";
 #[derive(Clone, Debug)]
 pub struct EnvironmentDisk {
     dir: PathBuf,
+    pub(super) root_args: String,
     pub(super) layers: Option<String>,
 }
 
 impl EnvironmentDisk {
     /// Use the environment directory `dir`, which must hold `rootfs.qcow2`,
-    /// `vmlinuz` and `initrd`. Layered environments also have `layers.tar` and
+    /// `vmlinuz`, `initrd` and `root-args`. Layered environments also have `layers.tar` and
     /// its digest in `identity`. Either layout may include `inputs.ext4`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
@@ -57,7 +58,12 @@ impl EnvironmentDisk {
         } else {
             ensure!(!archive.exists(), "missing layers.tar digest in identity");
         }
-        Ok(Self { dir, layers })
+        let root_args = std::fs::read_to_string(dir.join("root-args")).context("read root-args")?;
+        Ok(Self {
+            dir,
+            layers,
+            root_args,
+        })
     }
 
     /// Use `dir` if given; otherwise run the program named by
@@ -136,6 +142,7 @@ impl EnvironmentDisk {
             Some(self.rootfs()),
             Some(self.kernel()),
             Some(self.initrd()),
+            Some(self.dir.join("root-args")),
             self.inputs(),
         ];
         for file in files.into_iter().flatten() {
@@ -170,15 +177,13 @@ mod tests {
     fn open_requires_the_boot_files() {
         let dir = tempfile::tempdir().unwrap();
         assert!(EnvironmentDisk::open(dir.path()).is_err());
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
-            std::fs::write(dir.path().join(file), file).unwrap();
-        }
+        boot_files(dir.path());
         let disk = EnvironmentDisk::open(dir.path()).unwrap();
         assert!(disk.inputs().is_none());
     }
 
     fn boot_files(dir: &Path) {
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+        for file in ["rootfs.qcow2", "vmlinuz", "initrd", "root-args"] {
             std::fs::write(dir.join(file), file).unwrap();
         }
     }
@@ -277,9 +282,7 @@ mod tests {
     #[test]
     fn identity_outside_the_store_changes_with_the_files() {
         let dir = tempfile::tempdir().unwrap();
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
-            std::fs::write(dir.path().join(file), file).unwrap();
-        }
+        boot_files(dir.path());
         let disk = EnvironmentDisk::open(dir.path()).unwrap();
         let before = disk.identity().unwrap();
         std::fs::write(dir.path().join("rootfs.qcow2"), "changed").unwrap();

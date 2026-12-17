@@ -24,7 +24,7 @@ enum Command {
     Setup { environment: String },
     Install {
         /// The environment's boot files: `rootfs.qcow2`, `vmlinuz`, `initrd`,
-        /// `layers.tar`, `identity` and optional `inputs.ext4`. Without it, tmachine runs the program
+        /// `root-args`, `layers.tar`, `identity` and optional `inputs.ext4`. Without it, tmachine runs the program
         /// named by TMACHINE_RESOLVE_ENVIRONMENT with the environment's name
         /// and uses the directory it prints.
         #[arg(long, value_name = "DIR")]

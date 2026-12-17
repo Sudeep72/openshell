@@ -25,6 +25,12 @@ case " $(cat /proc/cmdline) " in
     *" tmachine.layers=$digest "*) ;;
     *) echo "tmachine: wrong layer digest $digest" >&2; exit 1 ;;
 esac
+# Populate Fedora's /home and /var subvolumes before systemd mounts them.
+for path in /home /var; do
+    if findmnt --fstab --mountpoint "$path" >/dev/null; then
+        mount "$path"
+    fi
+done
 tar --numeric-owner --xattrs --xattrs-include='*' -xpf "$device" -C /
 printf '%s\n' "$digest" > /etc/tmachine-layers
 trap - EXIT
