@@ -222,7 +222,6 @@
         lib.tmachine = testMachines.lib;
 
         checks = testMachines.checks { inherit flake-parts system tmachineModule; } // {
-          tmachine-assemble = testMachines.assembleCheck;
         };
 
         devShells = {

@@ -32,8 +32,8 @@ rec {
   # - install: an optional hook ({ playbooks; inputs; vars; }) run when
   #   OpenShell is installed, merged with the features' hooks.
   #
-  # `disk` is the environment's boot files (setup disk, kernel, initrd and an
-  # inputs disk with the base's and features' images), assembled locally.
+  # `disk` links the distro disk, kernel, initrd and optional image inputs
+  # alongside the ordered files to extract on first boot.
   mkEnvironment =
     {
       name,
@@ -110,26 +110,10 @@ rec {
     assert lib.assertMsg (helmConflicts == [ ]) "environment ${name}: ${builtins.head helmConflicts}";
     {
       inherit name;
-      disk = assemble.mkDisk {
+      disk = assemble.mkEnvironment {
         name = "tmachine-env-${name}";
-        layers = [
-          "${image}/rootfs.tar.zst"
-        ]
-        ++ base.layers
-        ++ lib.concatMap (a: a.layers or [ ]) applied;
-        # `identity` is a digest of the boot files, which tmachine keys
-        # install disks on. The store path isn't enough: assembly is
-        # reproducible, but the distro bases and package-manager layers it
-        # stacks are built in VMs and aren't, so after a local GC and rebuild
-        # the same path can hold different bytes.
-        extraCommands = ''
-          ln -s ${image}/vmlinuz "$out/vmlinuz"
-          ln -s ${image}/initrd "$out/initrd"
-          ${lib.optionalString (inputs != null) ''ln -s ${inputs} "$out/inputs.ext4"''}
-          (cd "$out" && sha256sum rootfs.qcow2 vmlinuz initrd ${
-            lib.optionalString (inputs != null) "inputs.ext4"
-          }) > "$out/identity"
-        '';
+        inherit image inputs;
+        layers = base.layers ++ lib.concatMap (a: a.layers) applied;
       };
     }
     // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; };

@@ -18,6 +18,14 @@ mount -o remount,bind,ro "$work/lower"
 mount -t overlay overlay \
   -o "lowerdir=$work/lower,upperdir=$out/upper,workdir=$out/work" \
   "$work/target"
+# OverlayFS doesn't cross mount points. Capture Fedora's separate /var too.
+if mountpoint -q /var; then
+  mkdir -p "$out/var-upper" "$out/var-work"
+  mount --bind /var "$work/lower/var"
+  mount -t overlay overlay \
+    -o "lowerdir=$work/lower/var,upperdir=$out/var-upper,workdir=$out/var-work" \
+    "$work/target/var"
+fi
 for d in proc sys dev; do
   mount --rbind "/$d" "$work/target/$d"
 done
@@ -45,6 +53,11 @@ esac
 
 # Lazily: SELinux keeps the chroot's /sys/fs/selinux busy.
 umount -R -l "$work/target"
+if [ -d "$out/var-upper" ]; then
+  # Never replace /var's label with the scratch directory's label.
+  chcon --reference=/var "$out/var-upper"
+  mv "$out/var-upper" "$out/upper/var"
+fi
 python3 /usr/local/libexec/tmachine-check-no-deletions.py "$out/upper" "$work/lower"
 
 # Archive what's in the upper directory, not the directory itself, whose mode

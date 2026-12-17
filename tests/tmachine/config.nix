@@ -14,7 +14,11 @@ let
   gnuTarget = toolchains.${if isAarch64 then "aarch64-gnu" else "x86_64-gnu"}.target;
   muslTarget = toolchains.${if isAarch64 then "aarch64-musl" else "x86_64-musl"}.target;
   images = import ./images.nix {
-    inherit pkgs qemuPkgs firmwarePkgs;
+    inherit
+      pkgs
+      qemuPkgs
+      firmwarePkgs
+      ;
   };
   guestInputs = import ./guest-inputs.nix {
     inherit pkgs isAarch64;
@@ -22,7 +26,7 @@ let
   # Headless QEMU (no GUI, audio or USB redirection): about half the
   # download of the default build, and cached by cache.nixos.org.
   qemu = qemuPkgs.qemu_test;
-  assemble = import ./assemble.nix { inherit pkgs qemu; };
+  assemble = import ./assemble.nix { inherit pkgs; };
   layers = import ./layers.nix {
     inherit pkgs guestInputs images;
   };
@@ -225,7 +229,6 @@ in
   inherit (core) config environments;
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
-  assembleCheck = assemble.check;
   checks = import ./checks.nix {
     inherit
       pkgs

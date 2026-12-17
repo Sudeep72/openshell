@@ -14,9 +14,9 @@ use super::ansible_hash::hash_sources;
 use super::layer::{cached_install_disk, hash_extra_vars, hash_files};
 use super::setup::EnvironmentDisk;
 
-const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v5";
+const INSTALL_CACHE_VERSION: &[u8] = b"tmachine-install-blake3-v6";
 
-/// Install OpenShell on an overlay of the environment's setup disk (reusing
+/// Install OpenShell on an overlay of the distro disk (reusing
 /// a cached install disk). Returns the installed disk.
 pub async fn install(
     env_disk: &EnvironmentDisk,
@@ -52,7 +52,7 @@ fn install_hash(
 ) -> Result<String> {
     let mut hasher = Hasher::new();
     hasher.update(INSTALL_CACHE_VERSION);
-    // Changes whenever the setup disk, kernel or inputs disk do.
+    // Covers the backing disk, boot files, ordered layers and optional inputs.
     let setup = env_disk.identity()?;
     hasher.update(&(setup.len() as u64).to_le_bytes());
     hasher.update(&setup);

@@ -11,6 +11,7 @@ let
   inputsMountScript = ''
     #!/bin/sh
     set -eu
+    if [ "$(cat /sys/block/vdb/serial)" = tmachine-layers ]; then exit 0; fi
     mkdir -p /mnt/tmachine-inputs
     if ! mountpoint -q /mnt/tmachine-inputs; then
       if [ -d /sys/fs/selinux ]; then
@@ -49,10 +50,6 @@ let
       "usr/local/libexec/openshell-test"
     ];
     files = [
-      {
-        path = "etc/fstab";
-        content = "/dev/vda / ext4 defaults,discard 0 1\n";
-      }
       {
         path = "etc/cloud/cloud-init.disabled";
         content = "";
@@ -147,6 +144,14 @@ let
   # Fedora must boot with SELinux enforcing and nothing denied: the machine
   # isn't ready otherwise, so a labelling regression fails every Fedora run.
   fedora = {
+    # tmachine forwards SSH over TCP. The generated vsock listener also
+    # runs systemd-ssh-issue, which triggers an AVC writing to journald.
+    symlinks = [
+      {
+        path = "etc/systemd/system/sshd-vsock.socket";
+        target = "/dev/null";
+      }
+    ];
     files = [
       {
         path = "usr/local/libexec/openshell-test/selinux-check.sh";

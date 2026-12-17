@@ -14,17 +14,19 @@ use super::layer::hash_file;
 pub const RESOLVE_ENVIRONMENT: &str = "TMACHINE_RESOLVE_ENVIRONMENT";
 
 /// An environment's boot files, prepared by the caller (the Nix wrappers
-/// build `tmachine-envs.<environment>`): the qcow2 setup disk, the distro
-/// kernel and initrd, and the read-only inputs disk if the environment has
-/// one.
+/// build `tmachine-envs.<environment>`): the distro disk, kernel and initrd,
+/// the first-boot layers, and an optional read-only image inputs disk.
 #[derive(Clone, Debug)]
 pub struct EnvironmentDisk {
     dir: PathBuf,
+    pub(super) root_args: String,
+    pub(super) layers: Option<String>,
 }
 
 impl EnvironmentDisk {
     /// Use the environment directory `dir`, which must hold `rootfs.qcow2`,
-    /// `vmlinuz` and `initrd`, and may hold `inputs.ext4`.
+    /// `vmlinuz`, `initrd` and `root-args`. Layered environments also have `layers.tar` and
+    /// its digest in `identity`. Either layout may include `inputs.ext4`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         let dir = dir
@@ -37,7 +39,31 @@ impl EnvironmentDisk {
                 dir.display()
             );
         }
-        Ok(Self { dir })
+        let archive = dir.join("layers.tar");
+        let identity = dir.join("identity");
+        let layers = if identity.exists() {
+            std::fs::read_to_string(&identity)?
+                .lines()
+                .find_map(|line| line.strip_suffix("  layers.tar").map(str::to_owned))
+        } else {
+            None
+        };
+        if let Some(hash) = &layers {
+            ensure!(
+                hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid layers.tar digest"
+            );
+            let size = archive.metadata().context("missing layers.tar")?.len();
+            ensure!(size > 0 && size % 512 == 0, "invalid layers.tar size");
+        } else {
+            ensure!(!archive.exists(), "missing layers.tar digest in identity");
+        }
+        let root_args = std::fs::read_to_string(dir.join("root-args")).context("read root-args")?;
+        Ok(Self {
+            dir,
+            layers,
+            root_args,
+        })
     }
 
     /// Use `dir` if given; otherwise run the program named by
@@ -92,7 +118,7 @@ impl EnvironmentDisk {
     }
 
     /// Identifies the environment's files, for the install cache, whose
-    /// overlays name the setup disk by its canonical path: that path, and the
+    /// overlays name the distro disk by its canonical path: that path, and the
     /// digest the Nix assembly writes to `identity`, or else a hash of the
     /// files. Not the store path: the bases and package-manager layers aren't
     /// reproducible, so a rebuilt environment can hold different bytes at the
@@ -116,6 +142,7 @@ impl EnvironmentDisk {
             Some(self.rootfs()),
             Some(self.kernel()),
             Some(self.initrd()),
+            Some(self.dir.join("root-args")),
             self.inputs(),
         ];
         for file in files.into_iter().flatten() {
@@ -150,15 +177,13 @@ mod tests {
     fn open_requires_the_boot_files() {
         let dir = tempfile::tempdir().unwrap();
         assert!(EnvironmentDisk::open(dir.path()).is_err());
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
-            std::fs::write(dir.path().join(file), file).unwrap();
-        }
+        boot_files(dir.path());
         let disk = EnvironmentDisk::open(dir.path()).unwrap();
         assert!(disk.inputs().is_none());
     }
 
     fn boot_files(dir: &Path) {
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
+        for file in ["rootfs.qcow2", "vmlinuz", "initrd", "root-args"] {
             std::fs::write(dir.join(file), file).unwrap();
         }
     }
@@ -229,11 +254,35 @@ mod tests {
     }
 
     #[test]
+    fn layers_require_a_digest_and_a_complete_block_device() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        boot_files(root);
+        let archive = root.join("layers.tar");
+        std::fs::write(&archive, [0; 512]).unwrap();
+        assert!(EnvironmentDisk::open(root).is_err());
+        let manifest = |hash: &str| {
+            std::fs::write(root.join("identity"), format!("{hash}  layers.tar\n")).unwrap();
+        };
+        manifest("invalid");
+        assert!(EnvironmentDisk::open(root).is_err());
+        manifest(&"a".repeat(64));
+        let first = EnvironmentDisk::open(root).unwrap().identity().unwrap();
+        manifest(&"b".repeat(64));
+        assert_ne!(
+            first,
+            EnvironmentDisk::open(root).unwrap().identity().unwrap()
+        );
+        std::fs::write(&archive, [0; 511]).unwrap();
+        assert!(EnvironmentDisk::open(root).is_err());
+        std::fs::remove_file(&archive).unwrap();
+        assert!(EnvironmentDisk::open(root).is_err());
+    }
+
+    #[test]
     fn identity_outside_the_store_changes_with_the_files() {
         let dir = tempfile::tempdir().unwrap();
-        for file in ["rootfs.qcow2", "vmlinuz", "initrd"] {
-            std::fs::write(dir.path().join(file), file).unwrap();
-        }
+        boot_files(dir.path());
         let disk = EnvironmentDisk::open(dir.path()).unwrap();
         let before = disk.identity().unwrap();
         std::fs::write(dir.path().join("rootfs.qcow2"), "changed").unwrap();

@@ -42,9 +42,9 @@ pub(super) async fn cached_install_disk(
     }
 
     let image = QemuImage::create(&env_disk.rootfs(), temporary_disk.clone()).await?;
-    let mut vm = QemuVm::start(env_disk, &image).await?;
+    let mut vm = QemuVm::start(env_disk, &image, true).await?;
     let provision = async {
-        wait_for_guest_ready(&mut vm).await?;
+        wait_for_guest_ready(&mut vm, env_disk).await?;
         run_playbooks(playbooks, extra_vars).await?;
         // A layer is only cached after a clean power-off, so failing here is an
         // error rather than something to log and move past.

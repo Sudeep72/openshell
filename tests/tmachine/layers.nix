@@ -53,8 +53,8 @@ let
       '';
 
   distroDirs = {
-    ubuntu = listDirs "ubuntu" "${images.ubuntu}/rootfs.tar.zst";
-    fedora = listDirs "fedora" "${images.fedora}/rootfs.tar.zst";
+    ubuntu = "${images.ubuntu}/dirs";
+    fedora = "${images.fedora}/dirs";
   };
   # Owner-1000 directories from home/tmachine down to `path`, for dirs.
   homeDirs =
@@ -131,7 +131,7 @@ let
           pkgs.e2fsprogs
           pkgs.zstd
         ];
-        # Reproducible, as setup disks are (assemble.nix): a fixed UUID, hash
+        # For reproducibility use a fixed UUID, hash
         # seed and time, and the staged files' times pinned too.
         E2FSPROGS_FAKE_TIME = "315532800";
       }

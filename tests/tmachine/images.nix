@@ -16,9 +16,8 @@ let
     qemu = qemuPkgs.qemu.override { hostCpuOnly = true; };
   };
 
-  # Cloud-init user-data that provisions the `tmachine` user and streams the
-  # live root filesystem (with full PAX xattrs including security.selinux and
-  # security.capability), kernel, and initrd onto the attached /dev/vdb drive.
+  # Initialize the upstream disk once. Export only what direct kernel boot
+  # and the file-layer builder need, leaving the native filesystem intact.
   extractUserData = pkgs.writeText "tmachine-extract-user-data" ''
     #cloud-config
     users:
@@ -29,79 +28,37 @@ let
         sudo: ALL=(ALL) NOPASSWD:ALL
     ssh_pwauth: true
     write_files:
-      - path: /usr/local/sbin/extract-rootfs.sh
+      - path: /usr/local/sbin/tmachine-init
         permissions: '0755'
         content: |
-          #!/bin/bash
-          set -uxo pipefail
-
-          cleanup() {
-            sync || true
-            umount /mnt/out 2>/dev/null || true
-            poweroff -f || poweroff || true
-          }
-          trap cleanup EXIT
-
-          mkdir -p /mnt/out
-          mount /dev/vdb /mnt/out
-
-          KVER="$(uname -r)"
-
-          # A failure here skips the DONE marker, which fails the build.
-          cp "/boot/vmlinuz-''${KVER}" /mnt/out/vmlinuz || exit 1
-          if [ -f /etc/fedora-release ]; then
-            # Fedora's host-only initramfs has the btrfs root's drivers, not
-            # the ext4-on-virtio root tmachine boots.
-            dracut --force --no-hostonly --add-drivers "ext4 virtio_blk virtio_pci virtio_net" --kver "$KVER" /mnt/out/initrd || exit 1
-          else
-            cp "/boot/initrd.img-''${KVER}" /mnt/out/initrd || exit 1
-          fi
-
-          for _ in $(seq 1 10); do
-            if ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1; then
-              break
-            fi
-            sleep 1
-          done
-
-          # GNU tar exits 1 on harmless "file changed as we read it" / ignored sockets on live /.
-          tar_rc=0
-          tar --format=pax \
-            --xattrs --xattrs-include='*' \
-            --numeric-owner \
-            --sort=name \
-            --warning=no-file-ignored \
-            --warning=no-file-changed \
-            --exclude='./proc/*' \
-            --exclude='./sys/*' \
-            --exclude='./dev/*' \
-            --exclude='./run/*' \
-            --exclude='./tmp/*' \
-            --exclude='./var/tmp/*' \
-            --exclude='./mnt/out' \
-            --exclude='./mnt/out/*' \
-            --exclude='./boot/*' \
-            --exclude='./lost+found' \
-            --exclude='./usr/local/sbin/extract-rootfs.sh' \
-            --exclude='./var/cache/apt/archives/*.deb' \
-            --exclude='./var/cache/dnf/*' \
-            --exclude='./var/cache/libdnf5/*' \
-            --exclude='./var/log/journal/*' \
-            --exclude='./var/log/*.log' \
-            --exclude='./etc/NetworkManager/system-connections/*' \
-            -C / \
-            -cf /mnt/out/rootfs.tar . || tar_rc=$?
-
-          if [ "$tar_rc" -gt 1 ]; then
-            echo "ERROR: tar failed with exit code ''${tar_rc}"
-            exit "$tar_rc"
-          fi
-
-          echo "ok" > /mnt/out/DONE
-          sync
-          umount /mnt/out
+          ${builtins.replaceStrings [ "\n" ] [ "\n          " ] (
+            builtins.readFile ./scripts/layer-init.sh
+          )}
+    power_state:
+      mode: poweroff
+      delay: now
     runcmd:
-      - [ /usr/local/sbin/extract-rootfs.sh ]
+      - |
+        set -eu
+        mkdir -p /mnt/out
+        mount /dev/vdb /mnt/out
+        kver=$(uname -r)
+        cp "/boot/vmlinuz-$kver" /mnt/out/vmlinuz
+        if [ -f /etc/fedora-release ]; then
+          cp "/boot/initramfs-$kver.img" /mnt/out/initrd
+        else
+          cp "/boot/initrd.img-$kver" /mnt/out/initrd
+        fi
+        # Fedora uses a Btrfs subvolume and partition numbers vary by arch.
+        root="root=UUID=$(findmnt -no UUID /)"
+        if [ "$(findmnt -no FSTYPE /)" = btrfs ]; then
+          root="$root rootflags=subvol=$(findmnt -no FSROOT /)"
+        fi
+        echo "$root" > /mnt/out/root-args
+        find / /home /var -xdev \( -type d -o -type l \) -printf '%p\n' | sed 's,^/,,' | LC_ALL=C sort -u > /mnt/out/dirs
+        rm -f /etc/NetworkManager/system-connections/*
+        echo ok > /mnt/out/DONE
+        umount /mnt/out
   '';
 
   extractMetaData = pkgs.writeText "tmachine-extract-meta-data" ''
@@ -137,11 +94,12 @@ let
         "virtio-net-pci,netdev=net0"
       ];
       collect = ''
-        debugfs -R "dump /vmlinuz $out/vmlinuz" out.ext4
-        debugfs -R "dump /initrd $out/initrd" out.ext4
-
-        debugfs -R "dump /rootfs.tar rootfs.tar" out.ext4
-        zstd -T0 -3 -f rootfs.tar -o "$out/rootfs.tar.zst"
+        for file in vmlinuz initrd root-args dirs; do
+          debugfs -R "dump /$file $out/$file" out.ext4
+          test -s "$out/$file"
+        done
+        qemu-img convert -O qcow2 -c -o compression_type=zstd work.qcow2 "$out/rootfs.qcow2"
+        (cd "$out" && sha256sum rootfs.qcow2 vmlinuz initrd root-args > identity)
       '';
     };
 

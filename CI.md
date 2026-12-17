@@ -35,9 +35,10 @@ workflow enforces it.
 exact-revision binaries and OCI image artifacts and runs one job per row of
 `tests/suites/ci-matrix.yaml` on KVM-enabled runners, through
 `openshell-test-runner run --matrix`. Nix and Cachix cache the distro bases and
-setup layers; each job pulls its pinned container images, builds its inputs
-disk, assembles its environment's setup disk locally, and `tmachine` gives each
-run a fresh writable overlay (see
+file layers. Each job pulls pinned container images, builds its inputs disk
+and combines only the selected layers into a tar archive. The first boot
+applies that archive to a writable overlay of the cached distro disk before
+systemd starts. Each test session uses a disposable overlay (see
 [tests/tmachine/README.md](tests/tmachine/README.md)). Core's rows use the k3s
 environments; the Docker and Podman rows live in `ai-openshell/desktop`.
 The Kubernetes and Windows workflows provide the coverage that has not migrated

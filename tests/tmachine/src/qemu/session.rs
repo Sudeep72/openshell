@@ -90,8 +90,9 @@ impl Session {
         let install_disk = install(env_disk, environment, installer).await?;
         let dir = tempdir().context("create session directory")?;
         let image = QemuImage::create(&install_disk, dir.path().join("session.qcow2")).await?;
-        let mut vm = QemuVm::start(env_disk, &image).await?;
-        if let Err(err) = wait_for_guest_ready(&mut vm).await {
+        // With no installer the disposable session is itself the first boot.
+        let mut vm = QemuVm::start(env_disk, &image, install_disk == env_disk.rootfs()).await?;
+        if let Err(err) = wait_for_guest_ready(&mut vm, env_disk).await {
             vm.kill().await;
             return Err(err);
         }
@@ -157,12 +158,27 @@ impl Session {
 }
 
 /// Wait until the VM accepts SSH and `tmachine-ready.target` reaches active.
-pub(super) async fn wait_for_guest_ready(vm: &mut QemuVm) -> Result<()> {
-    wait_for_ssh(vm).await?;
+pub(super) async fn wait_for_guest_ready(vm: &mut QemuVm, disk: &EnvironmentDisk) -> Result<()> {
+    let output = wait_for_ssh(vm, disk.layers.is_some())
+        .await
+        .with_context(|| format!("guest console:\n{}", vm.console_tail()))?;
+    // A partial archive may omit the very units that would gate readiness.
+    if let Some(expected) = &disk.layers {
+        ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == expected,
+            "guest did not apply expected layers {expected}:\n{}",
+            vm.console_tail()
+        );
+    }
     wait_for_ready_target(vm).await
 }
 
-async fn wait_for_ssh(vm: &mut QemuVm) -> Result<()> {
+async fn wait_for_ssh(vm: &mut QemuVm, layered: bool) -> Result<Output> {
+    let probe: &[&str] = if layered {
+        &["cat", "/etc/tmachine-layers"]
+    } else {
+        &["true"]
+    };
     let started = Instant::now();
     loop {
         if let Some(status) = vm.try_wait() {
@@ -171,8 +187,14 @@ async fn wait_for_ssh(vm: &mut QemuVm) -> Result<()> {
                 ssh_port()
             );
         }
-        match ssh_exec_timeout(&["true"], SSH_PROBE_TIMEOUT).await {
-            Ok(output) if output.status.success() => return Ok(()),
+        match ssh_exec_timeout(probe, SSH_PROBE_TIMEOUT).await {
+            // SSH reports transport errors as 255. A missing marker is a
+            // guest error, not a reason to retry until the SSH timeout.
+            Ok(output)
+                if output.status.success() || (layered && output.status.code() == Some(1)) =>
+            {
+                return Ok(output);
+            }
             Ok(_) | Err(_) if started.elapsed() < SSH_READY_TIMEOUT => {
                 tokio::time::sleep(SSH_READY_INTERVAL).await;
             }

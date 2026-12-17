@@ -83,9 +83,10 @@ let
           })
         ];
       };
-      disk = assemble.mkDisk {
+      disk = assemble.mkEnvironment {
         name = "tmachine-package-builder-${name}";
-        layers = [ "${images.${distro}}/rootfs.tar.zst" ] ++ layers.bootLayers.${distro} ++ [ builder ];
+        image = images.${distro};
+        layers = layers.bootLayers.${distro} ++ [ builder ];
       };
     in
     runInVm {
@@ -93,7 +94,7 @@ let
       disk = "${disk}/rootfs.qcow2";
       outLabel = "PACKAGE_LAYER";
       failure = "installing the packages of ${name} failed; see the console output above";
-      kernelBoot = images.${distro};
+      kernelBoot = disk;
       extraDevices = [
         "-nic"
         "none"
