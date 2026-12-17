@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -23,19 +22,17 @@ pub async fn install(
     environment: &Environment,
     installer: &Installer,
 ) -> Result<PathBuf> {
-    let mut playbooks = Vec::new();
-    let mut inputs = BTreeMap::new();
-    let mut vars = BTreeMap::new();
-    if let Some(env_install) = &environment.install {
-        playbooks.extend(env_install.playbooks.iter().cloned());
-        inputs.extend(&env_install.inputs);
-        vars.extend(&env_install.vars);
-    }
-    playbooks.extend(installer.playbooks.iter().cloned());
-    inputs.extend(&installer.inputs);
-    vars.extend(&installer.vars);
-    let extra_vars = ExtraVars::resolve(inputs, vars)
-        .with_context(|| format!("installer {}", installer.name))?;
+    let hooks = environment.install.iter().chain([&installer.hook]);
+    let playbooks: Vec<_> = hooks
+        .clone()
+        .flat_map(|hook| &hook.playbooks)
+        .cloned()
+        .collect();
+    let extra_vars = ExtraVars::resolve(
+        hooks.clone().flat_map(|hook| &hook.inputs),
+        hooks.flat_map(|hook| &hook.vars),
+    )
+    .with_context(|| format!("installer {}", installer.name))?;
 
     if playbooks.is_empty() && extra_vars.is_empty() {
         return Ok(env_disk.rootfs());

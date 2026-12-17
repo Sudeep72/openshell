@@ -36,11 +36,9 @@ pub(super) async fn cached_install_disk(
         return Ok(disk);
     }
 
-    let temporary_disk = disks_dir.join(format!("{hash}.{}.tmp", std::process::id()));
-    if temporary_disk.exists() {
-        std::fs::remove_file(&temporary_disk)?;
-    }
-
+    // Same filesystem for atomic publication; drop cleans up even on cancellation.
+    let staging = tempfile::tempdir_in(&disks_dir)?;
+    let temporary_disk = staging.path().join("install.qcow2");
     let image = QemuImage::create(&env_disk.rootfs(), temporary_disk.clone()).await?;
     let mut vm = QemuVm::start(env_disk, &image, true).await?;
     let provision = async {
@@ -59,14 +57,10 @@ pub(super) async fn cached_install_disk(
 
     if let Err(err) = provision {
         vm.kill().await;
-        let _ = std::fs::remove_file(&temporary_disk);
         return Err(err);
     }
 
-    if let Err(err) = vm.wait(LAYER_POWER_OFF_TIMEOUT).await {
-        let _ = std::fs::remove_file(&temporary_disk);
-        return Err(err);
-    }
+    vm.wait(LAYER_POWER_OFF_TIMEOUT).await?;
 
     std::fs::rename(&temporary_disk, &disk).with_context(|| {
         format!(
