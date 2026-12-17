@@ -31,6 +31,7 @@ let
           guestInputs.otlpCollectorImage
         ]
         ++ guestInputs.spireImages
+        ++ guestInputs.envoyGatewayImages
         ++ map (release: release.image) (builtins.attrValues guestInputs.agentSandboxReleases)
       );
 
@@ -93,6 +94,14 @@ let
       {
         path = "var/lib/openshell/k3s/otlp-collector.yaml";
         src = "${../../support/kube/fixtures/otlp-collector.yaml}";
+      }
+      {
+        path = "var/lib/openshell/k3s/envoy-gateway-install.yaml";
+        src = "${guestInputs.envoyGatewayManifest}";
+      }
+      {
+        path = "var/lib/openshell/k3s/envoy-gateway.yaml";
+        src = "${../../support/kube/fixtures/envoy-gateway.yaml}";
       }
       {
         path = "var/lib/openshell/k3s/spire.tgz";

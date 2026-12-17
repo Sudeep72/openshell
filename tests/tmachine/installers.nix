@@ -69,6 +69,7 @@ let
       fixtures = [
         "app-listener-tls"
         "service-router-pki"
+        "envoy-gateway"
       ];
       values = [
         "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
