@@ -30,13 +30,76 @@ pub use ssh_activity::SshActivityEvent;
 
 use serde::{Deserialize, Serialize};
 
-/// Top-level OCSF event enum encompassing all supported event classes.
-///
-/// Serialization delegates directly to the inner event struct (untagged).
-/// Deserialization dispatches on the `class_uid` field to select the
-/// correct variant, avoiding the ambiguity of `#[serde(untagged)]`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OcsfEvent {
+/// Defines `OcsfEvent` and its per-variant dispatch from one list. Each
+/// variant shares its name with its [`EventClass`].
+macro_rules! ocsf_events {
+    ($($(#[$doc:meta])* $variant:ident($event:ty),)*) => {
+        /// Top-level OCSF event enum encompassing all supported event classes.
+        ///
+        /// Serialization delegates directly to the inner event struct (untagged).
+        /// Deserialization dispatches on the `class_uid` field to select the
+        /// correct variant, avoiding the ambiguity of `#[serde(untagged)]`.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum OcsfEvent {
+            $($(#[$doc])* $variant($event),)*
+        }
+
+        impl Serialize for OcsfEvent {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                match self {
+                    $(Self::$variant(e) => e.serialize(serializer),)*
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for OcsfEvent {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let value = serde_json::Value::deserialize(deserializer)?;
+                let class_uid = value
+                    .get("class_uid")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| serde::de::Error::missing_field("class_uid"))?;
+                let class = u32::try_from(class_uid)
+                    .ok()
+                    .and_then(EventClass::from_uid)
+                    .ok_or_else(|| {
+                        serde::de::Error::custom(format!("unknown OCSF class_uid: {class_uid}"))
+                    })?;
+                match class {
+                    $(EventClass::$variant => serde_json::from_value(value).map(Self::$variant),)*
+                }
+                .map_err(serde::de::Error::custom)
+            }
+        }
+
+        impl OcsfEvent {
+            /// Returns the OCSF event class of this event.
+            #[must_use]
+            pub fn class(&self) -> EventClass {
+                match self {
+                    $(Self::$variant(_) => EventClass::$variant,)*
+                }
+            }
+
+            /// Returns the base event data common to all event classes.
+            #[must_use]
+            pub fn base(&self) -> &BaseEventData {
+                match self {
+                    $(Self::$variant(e) => &e.base,)*
+                }
+            }
+
+            /// Returns mutable base data common to all event classes.
+            pub(crate) fn base_mut(&mut self) -> &mut BaseEventData {
+                match self {
+                    $(Self::$variant(e) => &mut e.base,)*
+                }
+            }
+        }
+    };
+}
+
+ocsf_events! {
     /// Network Activity [4001]
     NetworkActivity(NetworkActivityEvent),
     /// HTTP Activity [4002]
@@ -59,80 +122,7 @@ pub enum OcsfEvent {
     Base(BaseEvent),
 }
 
-impl Serialize for OcsfEvent {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Self::NetworkActivity(e) => e.serialize(serializer),
-            Self::HttpActivity(e) => e.serialize(serializer),
-            Self::SshActivity(e) => e.serialize(serializer),
-            Self::ProcessActivity(e) => e.serialize(serializer),
-            Self::Authentication(e) => e.serialize(serializer),
-            Self::DetectionFinding(e) => e.serialize(serializer),
-            Self::ApplicationLifecycle(e) => e.serialize(serializer),
-            Self::DeviceConfigStateChange(e) => e.serialize(serializer),
-            Self::ApiActivity(e) => e.serialize(serializer),
-            Self::Base(e) => e.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for OcsfEvent {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Deserialize into a raw JSON value first, then dispatch on class_uid.
-        let value = serde_json::Value::deserialize(deserializer)?;
-
-        let class_uid = value
-            .get("class_uid")
-            .and_then(serde_json::Value::as_u64)
-            .ok_or_else(|| serde::de::Error::missing_field("class_uid"))?;
-
-        let class = u32::try_from(class_uid)
-            .ok()
-            .and_then(EventClass::from_uid)
-            .ok_or_else(|| {
-                serde::de::Error::custom(format!("unknown OCSF class_uid: {class_uid}"))
-            })?;
-
-        match class {
-            EventClass::NetworkActivity => serde_json::from_value(value).map(Self::NetworkActivity),
-            EventClass::HttpActivity => serde_json::from_value(value).map(Self::HttpActivity),
-            EventClass::SshActivity => serde_json::from_value(value).map(Self::SshActivity),
-            EventClass::ProcessActivity => serde_json::from_value(value).map(Self::ProcessActivity),
-            EventClass::Authentication => serde_json::from_value(value).map(Self::Authentication),
-            EventClass::DetectionFinding => {
-                serde_json::from_value(value).map(Self::DetectionFinding)
-            }
-            EventClass::ApplicationLifecycle => {
-                serde_json::from_value(value).map(Self::ApplicationLifecycle)
-            }
-            EventClass::DeviceConfigStateChange => {
-                serde_json::from_value(value).map(Self::DeviceConfigStateChange)
-            }
-            EventClass::ApiActivity => serde_json::from_value(value).map(Self::ApiActivity),
-            EventClass::Base => serde_json::from_value(value).map(Self::Base),
-        }
-        .map_err(serde::de::Error::custom)
-    }
-}
-
 impl OcsfEvent {
-    /// Returns the OCSF event class of this event.
-    #[must_use]
-    pub fn class(&self) -> EventClass {
-        match self {
-            Self::NetworkActivity(_) => EventClass::NetworkActivity,
-            Self::HttpActivity(_) => EventClass::HttpActivity,
-            Self::SshActivity(_) => EventClass::SshActivity,
-            Self::ProcessActivity(_) => EventClass::ProcessActivity,
-            Self::Authentication(_) => EventClass::Authentication,
-            Self::DetectionFinding(_) => EventClass::DetectionFinding,
-            Self::ApplicationLifecycle(_) => EventClass::ApplicationLifecycle,
-            Self::DeviceConfigStateChange(_) => EventClass::DeviceConfigStateChange,
-            Self::ApiActivity(_) => EventClass::ApiActivity,
-            Self::Base(_) => EventClass::Base,
-        }
-    }
-
     /// Returns the OCSF `class_uid` for this event.
     #[must_use]
     pub fn class_uid(&self) -> u32 {
@@ -149,39 +139,6 @@ impl OcsfEvent {
             .and_then(|container| container.uid.as_deref())
             .or_else(|| self.base().unmapped.as_ref()?.get("sandbox_id")?.as_str())
             .filter(|id| !id.is_empty())
-    }
-
-    /// Returns the base event data common to all event classes.
-    #[must_use]
-    pub fn base(&self) -> &BaseEventData {
-        match self {
-            Self::NetworkActivity(e) => &e.base,
-            Self::HttpActivity(e) => &e.base,
-            Self::SshActivity(e) => &e.base,
-            Self::ProcessActivity(e) => &e.base,
-            Self::Authentication(e) => &e.base,
-            Self::DetectionFinding(e) => &e.base,
-            Self::ApplicationLifecycle(e) => &e.base,
-            Self::DeviceConfigStateChange(e) => &e.base,
-            Self::ApiActivity(e) => &e.base,
-            Self::Base(e) => &e.base,
-        }
-    }
-
-    /// Returns mutable base data common to all event classes.
-    pub(crate) fn base_mut(&mut self) -> &mut BaseEventData {
-        match self {
-            Self::NetworkActivity(e) => &mut e.base,
-            Self::HttpActivity(e) => &mut e.base,
-            Self::SshActivity(e) => &mut e.base,
-            Self::ProcessActivity(e) => &mut e.base,
-            Self::Authentication(e) => &mut e.base,
-            Self::DetectionFinding(e) => &mut e.base,
-            Self::ApplicationLifecycle(e) => &mut e.base,
-            Self::DeviceConfigStateChange(e) => &mut e.base,
-            Self::ApiActivity(e) => &mut e.base,
-            Self::Base(e) => &mut e.base,
-        }
     }
 }
 
