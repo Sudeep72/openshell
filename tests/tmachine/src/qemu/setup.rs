@@ -44,7 +44,7 @@ impl EnvironmentDisk {
     /// [`RESOLVE_ENVIRONMENT`] with the environment's name as its only
     /// argument and use the directory it prints. The Nix wrappers set it to
     /// a script that builds `tmachine-envs.<environment>`.
-    pub fn resolve(environment: &str, dir: Option<&Path>) -> Result<Self> {
+    pub async fn resolve(environment: &str, dir: Option<&Path>) -> Result<Self> {
         if let Some(dir) = dir {
             return Self::open(dir);
         }
@@ -55,16 +55,21 @@ impl EnvironmentDisk {
                  `.#openshell-test-runner` do)"
             )
         })?;
-        Self::resolve_with(Path::new(&resolver), environment)
+        Self::resolve_with(Path::new(&resolver), environment).await
     }
 
-    fn resolve_with(resolver: &Path, environment: &str) -> Result<Self> {
-        let output = std::process::Command::new(resolver)
+    async fn resolve_with(resolver: &Path, environment: &str) -> Result<Self> {
+        let output = tokio::process::Command::new(resolver)
+            .kill_on_drop(true)
             .arg(environment)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
-            .output()
-            .with_context(|| format!("run {}", resolver.display()))?;
+            .stdout(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("run {}", resolver.display()))?
+            .wait_with_output()
+            .await
+            .with_context(|| format!("wait for {}", resolver.display()))?;
         ensure!(
             output.status.success(),
             "{} {environment} failed ({})",
@@ -166,8 +171,8 @@ mod tests {
         path
     }
 
-    #[test]
-    fn resolve_runs_the_resolver_with_the_name() {
+    #[tokio::test]
+    async fn resolve_runs_the_resolver_with_the_name() {
         let env = tempfile::tempdir().unwrap();
         boot_files(env.path());
         let bin = tempfile::tempdir().unwrap();
@@ -177,26 +182,49 @@ mod tests {
             "[ \"$#\" = 1 ] && [ \"$1\" = 'a b;$(x)' ] && echo {}",
             env.path().display()
         );
-        let disk =
-            EnvironmentDisk::resolve_with(&resolver(bin.path(), &script), "a b;$(x)").unwrap();
+        let disk = EnvironmentDisk::resolve_with(&resolver(bin.path(), &script), "a b;$(x)")
+            .await
+            .unwrap();
         assert_eq!(disk.path(), env.path().canonicalize().unwrap());
     }
 
-    #[test]
-    fn resolve_fails_on_a_failing_or_ambiguous_resolver() {
+    #[tokio::test]
+    async fn resolve_fails_on_a_failing_or_ambiguous_resolver() {
         let bin = tempfile::tempdir().unwrap();
         let failing = resolver(bin.path(), "exit 3");
-        assert!(EnvironmentDisk::resolve_with(&failing, "env").is_err());
+        assert!(
+            EnvironmentDisk::resolve_with(&failing, "env")
+                .await
+                .is_err()
+        );
         let two = tempfile::tempdir().unwrap();
         let ambiguous = resolver(two.path(), "echo /a; echo /b");
-        assert!(EnvironmentDisk::resolve_with(&ambiguous, "env").is_err());
+        assert!(
+            EnvironmentDisk::resolve_with(&ambiguous, "env")
+                .await
+                .is_err()
+        );
     }
 
-    #[test]
-    fn resolve_prefers_the_given_directory() {
+    #[tokio::test]
+    async fn a_slow_resolver_can_be_cancelled() {
+        let bin = tempfile::tempdir().unwrap();
+        let slow = resolver(bin.path(), "exec sleep 2");
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            EnvironmentDisk::resolve_with(&slow, "env"),
+        )
+        .await;
+        assert!(result.is_err(), "resolver blocked the runtime until exit");
+    }
+
+    #[tokio::test]
+    async fn resolve_prefers_the_given_directory() {
         let env = tempfile::tempdir().unwrap();
         boot_files(env.path());
-        let disk = EnvironmentDisk::resolve("any", Some(env.path())).unwrap();
+        let disk = EnvironmentDisk::resolve("any", Some(env.path()))
+            .await
+            .unwrap();
         assert_eq!(disk.path(), env.path().canonicalize().unwrap());
     }
 
