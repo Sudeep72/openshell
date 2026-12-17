@@ -349,7 +349,28 @@ impl TrustedSidecarConfig {
             .map_err(|_| "workload.serialization: cannot inspect volumes".to_string())?;
         let spec = &pod["spec"];
         let secrets = [bootstrap_secret];
+        let native_volumes: Vec<_> = spec["volumes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|volume| {
+                protected_volumes.contains(&volume["name"].as_str().unwrap_or_default())
+            })
+            .collect();
         for volume in spec["volumes"].as_array().into_iter().flatten() {
+            if !protected_volumes.contains(&volume["name"].as_str().unwrap_or_default())
+                && native_volumes.iter().any(|native| {
+                    [("persistentVolumeClaim", "claimName"), ("csi", "driver")]
+                        .into_iter()
+                        .any(|(kind, identity)| {
+                            native[kind][identity]
+                                .as_str()
+                                .is_some_and(|value| volume[kind][identity] == value)
+                        })
+                })
+            {
+                return Err("workload.private_volume_alias: injected volume aliases native PVC or CSI storage".into());
+            }
             if !protected_volumes.contains(&volume["name"].as_str().unwrap_or_default())
                 && references_secrets(volume, &secrets)
             {
@@ -843,6 +864,28 @@ mod tests {
                 .unwrap_err()
                 .starts_with("workload.private_secret")
         );
+        for (kind, identity, value) in [
+            ("persistentVolumeClaim", "claimName", "private-workspace"),
+            ("csi", "driver", "private-spiffe.csi.example"),
+        ] {
+            let mut changed = original.clone();
+            let mut source = json!({});
+            source[identity] = json!(value);
+            changed["spec"]["volumes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"workspace",kind:source.clone()}));
+            source["readOnly"] = json!(true);
+            changed["spec"]["volumes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":"injected-alias",kind:source}));
+            assert!(
+                check(changed)
+                    .unwrap_err()
+                    .starts_with("workload.private_volume_alias")
+            );
+        }
         let mut changed = original;
         changed["spec"]["volumes"]
             .as_array_mut()
