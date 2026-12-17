@@ -88,18 +88,15 @@ pub async fn run(playbook: &Path, extra_vars: &ExtraVars) -> Result<()> {
     // data". Both emitters skip a dumb terminal, so don't forward the caller's
     // TERM.
     command.env("TERM", "dumb");
-    // The VM's SSH forward may not be the inventory's default port.
-    command
-        .arg("--extra-vars")
-        .arg(format!("ansible_port={}", crate::ssh_port()));
+    // Ansible splits key=value arguments on whitespace, even within one argv entry.
+    let mut vars = serde_json::json!({"ansible_port": crate::ssh_port().to_string()});
     for (name, path) in &extra_vars.inputs {
-        command
-            .arg("--extra-vars")
-            .arg(format!("{name}={}", path.display()));
+        vars[name] = serde_json::to_value(path)?;
     }
     for (name, value) in &extra_vars.vars {
-        command.arg("--extra-vars").arg(format!("{name}={value}"));
+        vars[name] = serde_json::Value::String(value.clone());
     }
+    command.arg("--extra-vars").arg(vars.to_string());
 
     // Stop ansible-playbook if the caller is dropped, for example when the
     // runner is cancelled.
