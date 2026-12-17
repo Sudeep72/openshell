@@ -69,7 +69,7 @@ Use a disposable cluster or isolated installation for the example and its verifi
   sidecar injector. Match CNI directories to your distribution.
 - Use a CNI that enforces ingress and egress NetworkPolicy in sandbox namespaces.
 - Install the Agent Sandbox controller and complete the base
-  [Kubernetes setup](/kubernetes/setup), including your gateway user authentication.
+  [Kubernetes setup](/kubernetes/setup). Confirm that your CLI can reach the gateway.
 - Use dedicated supervisors. Shared supervisors, warm pools, user namespaces, and
   the optional app listener are rejected when `trusted_sidecar` is configured.
 - Use a matching source checkout and gateway/runtime images containing the option.
@@ -146,8 +146,7 @@ TLS itself remains client-first; the TCP and TLS roles are reversed here.
 Run from the matching source checkout. Select a gateway/runtime image tag that
 contains the option and is available to the cluster's nodes. Keep the values
 files from your base installation. Apply them first and the mesh-only sidecar
-example second. The example does not configure gateway access or change its
-authentication and TLS settings.
+example second.
 
 For an existing release, export its saved values to a new private file. This
 captures settings supplied with Helm `--set` flags without overwriting your
@@ -204,11 +203,6 @@ into the cluster or supply private-registry overrides in an additional values
 file. Keep your existing deployment settings in the base file; do not upgrade an
 existing release with only the mesh example values.
 
-Gateway access is a prerequisite. Complete [Access Control](/kubernetes/access-control)
-and the [TLS client bundle setup](/kubernetes/setup#install-the-tls-client-bundle)
-for your gateway endpoint, then use that working CLI profile for verification.
-This guide does not require a particular user authentication method.
-
 Inspect a generated workload and supervisor Pod. Confirm sidecar injection,
 proxy-only token mounts, and the expected image and numeric identities. When
 upgrading Istio, update the admission contract to match the injector's output;
@@ -228,15 +222,11 @@ kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" apply \
   -f examples/istio-sidecar/verification.yaml
 kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
   wait --for=condition=Ready pod/upstream pod/outside --timeout=120s
-kubectl --kubeconfig="$OPENSHELL_TEST_KUBECONFIG" -n openshell \
-  port-forward service/openshell 28091:8080
 ```
 
 ### Verify with the CLI
 
-Use the working gateway profile from your base installation. If you change the
-endpoint, complete the linked gateway-access and CA-trust setup for that endpoint
-before continuing. Check the selected profile with `openshell status`.
+Use the gateway you configured in the base Kubernetes setup.
 
 The CLI smoke check uses an explicit Python image and a verification-only policy;
 it does not change the installation's default workload image:
@@ -290,9 +280,8 @@ its sandbox and preserves the probe result.
 
 The source checkout includes an opt-in testkit suite for the broader checks
 below. See the [example README](https://github.com/ai-openshell/openshell/tree/main/examples/istio-sidecar)
-for its prerequisites and runner. Use an already compatible test environment;
-do not change the installation's access controls to run it. The suite is manual
-and is not provisioned or executed by the standard CI matrix.
+for its prerequisites and runner. The suite is manual and is not provisioned or
+executed by the standard CI matrix.
 
 The suite creates one sandbox, repeats checks after stop/start replaces its
 workload Pod, and removes that sandbox. The Helm release and verification Pods
@@ -383,6 +372,6 @@ supervisors, warm pools, user namespaces, and the optional app listener.
 | Ambient control connection cannot start | Pair-specific HBONE transport and enforced supervisor application guards |
 | Application works but Pods remain unready | Kubelet probe paths and any mesh-rewritten source addresses |
 
-For broader deployment and authentication settings, see
+For the base deployment, see
 [Kubernetes setup](/kubernetes/setup) and
 [Gateway configuration](/how-it-works/gateways/configuration).

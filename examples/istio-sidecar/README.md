@@ -13,7 +13,7 @@ the OpenShell changes for this option; Istio itself needs no modification.
 | `values.yaml` | Administrator-owned sidecar contract; inherits chart image registry and repositories |
 | `deployment.yaml` | Example namespace, workload bootstrap egress to Istiod, and strict mesh mTLS |
 | `verification.yaml` | Disposable HTTP receiver, Service, mTLS policy, and external test client |
-| `verification-policy.yaml` | Workload policy for CLI verification with the existing gateway authentication |
+| `verification-policy.yaml` | Workload policy for CLI verification |
 | `run-test.sh` | Supplies environment details to the opt-in testkit suite; does not install dependencies |
 
 To build the example images from this checkout for an ARM64 test cluster:
@@ -34,15 +34,9 @@ architecture matching your cluster: use `DOCKER_PLATFORM=linux/amd64` for AMD64
 nodes. `DOCKER_PLATFORM` selects both staged binaries and the container platform;
 `PREBUILT_ARCH` alone does not select the Docker build platform.
 
-Use the guide's CLI verification commands with a working gateway profile from
-your base installation. Gateway access configuration is covered by the existing
-Kubernetes setup and access-control guides, not this mesh overlay.
-
-For contributor regression testing, the opt-in runner requires a prepared,
-disposable gateway supported by [testkit](../../tests/testkit/README.md).
-Testkit currently supports plaintext and mTLS profiles and rejects OIDC profiles;
-this is a test-harness limitation, not a mesh requirement. Leave the installation's
-access controls unchanged and use CLI verification when its profile is unsupported.
+Use the guide's CLI verification commands with your existing gateway.
+For contributor regression testing, prepare a disposable gateway according to
+the [testkit prerequisites](../../tests/testkit/README.md).
 
 With a compatible environment and the verification fixtures already installed:
 
