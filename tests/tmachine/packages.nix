@@ -40,6 +40,7 @@ let
     }:
     let
       builder = layers.mkLayer {
+        # .github/actions/setup-nix/action.yml excludes tmachine-layer-package-builder- from Cachix.
         name = "package-builder-${name}";
         dirs = [ { path = "var/tmp/tmachine-packages"; } ];
         files = [
@@ -83,6 +84,7 @@ let
         ];
       };
       disk = assemble.mkBootFiles {
+        # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
         name = "tmachine-package-builder-${name}";
         image = images.${distro};
         layers = [

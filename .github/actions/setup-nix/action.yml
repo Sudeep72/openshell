@@ -46,6 +46,8 @@ runs:
         #   from its registry or release, and an inputs disk is rebuilt from
         #   them in about 13 s, where storing it would add up to a gigabyte
         #   whenever any of its images changes.
+        # dockerTools.pullImage supplies docker-image-; the upstream k3s
+        # release filename supplies k3s-airgap-images- (tests/tmachine/guest-inputs.nix).
         pushFilter: "(-tmachine-env-|-tmachine-package-builder-|-tmachine-layer-package-builder-|-tmachine-inputs-|-docker-image-|-k3s-airgap-images-)"
 
     - name: Prepare Nix development shell

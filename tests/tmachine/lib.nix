@@ -119,6 +119,7 @@ rec {
         {
           inherit name;
           disk = assemble.mkBootFiles {
+            # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
             name = "tmachine-env-${name}";
             inherit image inputs;
             layers = base.layers ++ lib.concatMap (a: a.layers) applied;
