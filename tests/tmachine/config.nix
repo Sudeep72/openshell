@@ -236,6 +236,7 @@ in
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
+    inherit (core) environments;
     inherit
       assemble
       pkgs

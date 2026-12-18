@@ -130,6 +130,7 @@ let
         chmod 0644 staging/${lib.escapeShellArg image.path}
       '';
     in
+    # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
     pkgs.runCommand "tmachine-inputs-disk.ext4"
       {
         nativeBuildInputs = [

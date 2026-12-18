@@ -6,6 +6,7 @@
   assemble,
   library,
   bases,
+  environments,
   features,
 }:
 {
@@ -177,6 +178,8 @@ in
           };
         };
     in
+    # Evaluate even the environments outside the CI matrix without building them.
+    assert builtins.deepSeq (map (env: env.drvPath) (builtins.attrValues environments)) true;
     assert (builtins.tryEval (duplicateImage "fixture" false).disk.drvPath).success;
     assert !(builtins.tryEval (duplicateImage "fixture" true).disk.drvPath).success;
     assert lib.all (path: !(builtins.tryEval (duplicateImage path false).disk.drvPath).success) [
