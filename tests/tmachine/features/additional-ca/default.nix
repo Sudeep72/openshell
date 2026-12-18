@@ -6,31 +6,38 @@
 { pkgs, tmachineLib, ... }:
 let
   configMap = "openshell-test-additional-ca";
-  local = {
-    nativeBuildInputs = [ pkgs.openssl ];
-    extraBuild = builtins.readFile ./generate-ca.sh;
-    files = [
-      {
-        path = "etc/openshell-test/additional-ca/ca.pem";
-        src = "ca.pem";
-      }
-      {
-        path = "etc/openshell-test/additional-ca/ca-key.pem";
-        src = "ca-key.pem";
-        mode = "0600";
-        uid = 1000;
-        gid = 1000;
-      }
-      (tmachineLib.gatewayOverrideFile "additional-ca" ''
-        [openshell.supervisor.network]
-        additional_ca_bundle = "/etc/openshell-test/additional-ca/ca.pem"
-      '')
-      (tmachineLib.testEnvFile "additional-ca" {
-        OPENSHELL_TEST_ADDITIONAL_CA_CERT = "/etc/openshell-test/additional-ca/ca.pem";
-        OPENSHELL_TEST_ADDITIONAL_CA_KEY = "/etc/openshell-test/additional-ca/ca-key.pem";
-      })
+  ca = pkgs.runCommand "openshell-test-additional-ca" {
+    inherit configMap;
+    nativeBuildInputs = [
+      pkgs.openssl
+      pkgs.jq
     ];
+  } (builtins.readFile ./generate-ca.sh);
+  caFile = {
+    path = "etc/openshell-test/additional-ca/ca.pem";
+    src = "${ca}/ca.pem";
+    mode = "0644";
   };
+  keyFile = {
+    path = "etc/openshell-test/additional-ca/ca-key.pem";
+    src = "${ca}/ca-key.pem";
+    mode = "0600";
+    uid = 1000;
+    gid = 1000;
+  };
+  caEnv = tmachineLib.testEnvFile "additional-ca" {
+    OPENSHELL_TEST_ADDITIONAL_CA_CERT = "/${caFile.path}";
+    OPENSHELL_TEST_ADDITIONAL_CA_KEY = "/${keyFile.path}";
+  };
+  local.files = [
+    caFile
+    keyFile
+    (tmachineLib.gatewayOverrideFile "additional-ca" ''
+      [openshell.supervisor.network]
+      additional_ca_bundle = "/${caFile.path}"
+    '')
+    caEnv
+  ];
 in
 {
   name = "additional-ca";
@@ -39,22 +46,14 @@ in
   # Supervisors get the CA from a ConfigMap, and the gateway trusts it too,
   # for token endpoints tests serve on the node (provider-refresh).
   k3s = {
-    inherit (local) nativeBuildInputs extraBuild;
     files = [
-      (builtins.elemAt local.files 0)
-      (builtins.elemAt local.files 1)
-      # The gateway runs in a pod: it reaches servers on the node by the
-      # name sandboxes use. The cni0 bridge address reaches the node from
-      # pods by another address (provider-rotation's wrong-host checks).
-      (tmachineLib.testEnvFile "additional-ca" {
-        OPENSHELL_TEST_ADDITIONAL_CA_CERT = "/etc/openshell-test/additional-ca/ca.pem";
-        OPENSHELL_TEST_ADDITIONAL_CA_KEY = "/etc/openshell-test/additional-ca/ca-key.pem";
-        OPENSHELL_TEST_GATEWAY_REMOTE = "1";
-        OPENSHELL_TEST_SECOND_HOST_ADDRESS = "10.42.0.1";
-      })
+      caFile
+      keyFile
+      caEnv
     ];
     kubernetes = {
-      setup = ./k3s-setup.sh;
+      namespace = "openshell";
+      manifests = [ "${ca}/configmap.json" ];
       values = {
         supervisor.network.additionalCaConfigMapName = configMap;
         # The gateway trusts only this CA for its own outbound TLS.

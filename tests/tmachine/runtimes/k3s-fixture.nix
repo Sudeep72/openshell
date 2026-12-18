@@ -10,9 +10,9 @@
   unit,
   airgapImage,
 }:
+# apply-feature.nix validates the block.
 {
   name,
-  fail,
   kubernetes,
 }:
 let
@@ -22,7 +22,7 @@ let
   chart = kubernetes.chart or null;
   ready = kubernetes.ready or [ ];
   setup = kubernetes.setup or null;
-  values = kubernetes.values or { };
+  helmValues = kubernetes.values or { };
   kubectl = "/usr/local/bin/k3s kubectl";
   manifestDir = "var/lib/rancher/k3s/server/manifests";
   chartFile = "openshell-test-${name}.tgz";
@@ -76,17 +76,20 @@ let
 
   # JSON is valid YAML; Helm rejects the %YAML directive pkgs.formats.yaml
   # writes.
-  valuesFile = lib.optional (values != { }) {
+  valuesFile = lib.optional (helmValues != { }) {
     path = "etc/openshell-test/helm-values.d/${name}.yaml";
-    src = "${pkgs.writeText "${name}-helm-values.yaml" (builtins.toJSON values)}";
+    src = "${pkgs.writeText "${name}-helm-values.yaml" (builtins.toJSON helmValues)}";
     mode = "0644";
   };
 
   readyUnit = "tmachine-k3s-${name}.service";
+  # Each workload gets its rollout timeout, plus time to appear.
+  rolloutTimeout = 600;
+  appearSlack = 60;
   # A workload may not exist yet: k3s applies manifests after it starts.
   waitFor = workload: ''
     ExecStart=/bin/sh -c 'until ${kubectl} --namespace ${namespace} get ${workload} >/dev/null 2>&1; do sleep 2; done'
-    ExecStart=${kubectl} --namespace ${namespace} rollout status ${workload} --timeout=600s
+    ExecStart=${kubectl} --namespace ${namespace} rollout status ${workload} --timeout=${toString rolloutTimeout}s
   '';
   readyUnits = lib.optional (ready != [ ]) (unit {
     name = readyUnit;
@@ -101,7 +104,7 @@ let
       [Service]
       Type=oneshot
       RemainAfterExit=yes
-      TimeoutStartSec=${toString (60 + 660 * builtins.length ready)}
+      TimeoutStartSec=${toString ((rolloutTimeout + appearSlack) * builtins.length ready + appearSlack)}
       Environment=KUBECONFIG=/etc/rancher/k3s/k3s.yaml
       ${lib.concatMapStrings waitFor ready}
     '';
@@ -133,21 +136,16 @@ let
     '';
   });
 in
-if manifests != [ ] && chart != null then
-  fail "k3s.kubernetes has both manifests and a chart; give one"
-else if namespace == null && (chart != null || ready != [ ]) then
-  fail "k3s.kubernetes.namespace is needed for a chart or ready workloads"
-else
-  {
-    inherit values;
-    files =
-      workloadFiles
-      ++ valuesFile
-      ++ lib.optional (setup != null) {
-        path = setupPath;
-        src = "${setup}";
-        mode = "0755";
-      };
-    units = readyUnits ++ setupUnits;
-    images = map airgapImage (kubernetes.images or [ ]);
-  }
+{
+  inherit helmValues;
+  files =
+    workloadFiles
+    ++ valuesFile
+    ++ lib.optional (setup != null) {
+      path = setupPath;
+      src = "${setup}";
+      mode = "0755";
+    };
+  units = readyUnits ++ setupUnits;
+  images = map airgapImage (kubernetes.images or [ ]);
+}

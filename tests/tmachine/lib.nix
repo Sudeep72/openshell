@@ -48,8 +48,7 @@ rec {
         runtime = base.runtime or null;
         rootless = base.rootless or false;
       };
-      featureList = lib.flatten features;
-      applied = map (feature: applyFeature feature target) featureList;
+      applied = map (feature: applyFeature feature target) (lib.flatten features);
       checkFields =
         kind: fields: item:
         let
@@ -67,36 +66,32 @@ rec {
       invalidPart = part: part == "" || part == "." || part == "..";
       # k3s implementations give OpenShell's chart values in their own files,
       # and Helm keeps only the last value at a path (a list is replaced
-      # whole), so two features must not set the same path.
-      helmPaths =
+      # whole), so two features must not set the same path. Merge trees whose
+      # leaves name the feature, failing where both sides have a leaf.
+      helmOwners =
         let
-          leaves =
-            prefix: value:
-            if builtins.isAttrs value && !lib.isDerivation value then
-              lib.concatLists (lib.mapAttrsToList (key: v: leaves (prefix ++ [ key ]) v) value)
-            else
-              [ prefix ];
+          owner =
+            tree: if builtins.isString tree then tree else lib.head (lib.collect builtins.isString tree);
+          claim =
+            path: taken: new:
+            lib.foldl' (
+              acc: key:
+              if !(acc ? ${key}) then
+                acc // { ${key} = new.${key}; }
+              else if builtins.isAttrs acc.${key} && builtins.isAttrs new.${key} then
+                acc // { ${key} = claim (path ++ [ key ]) acc.${key} new.${key}; }
+              else
+                throw "environment ${name}: ${owner acc.${key}} and ${owner new.${key}} both set Helm value ${
+                  lib.concatStringsSep "." (path ++ [ key ])
+                }"
+            ) taken (builtins.attrNames new);
         in
-        lib.concatLists (
-          lib.zipListsWith (
-            feature: a:
-            map (path: {
-              feature = feature.name;
-              inherit path;
-            }) (leaves [ ] (a.helmValues or { }))
-          ) featureList applied
-        );
-      helmConflicts = lib.concatMap (
-        a:
-        map (b: "${a.feature} and ${b.feature} both set Helm value ${lib.concatStringsSep "." a.path}") (
-          lib.filter (
-            b:
-            b.feature != a.feature
-            && b.feature > a.feature
-            && (lib.lists.hasPrefix a.path b.path || lib.lists.hasPrefix b.path a.path)
-          ) helmPaths
-        )
-      ) helmPaths;
+        lib.foldl' (
+          taken: a:
+          claim [ ] taken (
+            lib.mapAttrsRecursiveCond (value: !lib.isDerivation value) (_: _: a.name) a.helmValues
+          )
+        ) { } applied;
       # One entry per path; the same path from two layers must be the same
       # file.
       imageList = lib.foldl' (
@@ -147,8 +142,7 @@ rec {
         vars = mergeHookValues "vars";
       };
     in
-    assert lib.assertMsg (helmConflicts == [ ]) "environment ${name}: ${builtins.head helmConflicts}";
-    builtins.deepSeq mergedInstall.inputs (
+    builtins.deepSeq [ helmOwners mergedInstall.inputs ] (
       builtins.deepSeq mergedInstall.vars (
         {
           inherit name;

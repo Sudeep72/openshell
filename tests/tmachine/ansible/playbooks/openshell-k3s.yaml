@@ -102,24 +102,8 @@
     # address must be the one of the node the tests run on. QEMU user
     # networking gives every boot the same guest address (10.0.2.15), so the
     # value stays valid when the disk is reused.
-    # The first address is IPv4, or IPv6 on an IPv6-only cluster
-    # (the k3s-ipv6 feature layer).
     - name: Discover the K3s node address
-      ansible.builtin.command:
-        argv:
-          - /usr/local/bin/k3s
-          - kubectl
-          - --request-timeout=10s
-          - get
-          - nodes
-          - --output=jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}
-      register: k3s_node_address
-      changed_when: false
-      until: >-
-        k3s_node_address.rc == 0
-        and k3s_node_address.stdout.split() | length > 0
-      retries: 30
-      delay: 2
+      ansible.builtin.include_tasks: k3s-node-address.yaml
 
     - name: Check the K3s cluster has a single node
       ansible.builtin.command:
@@ -127,11 +111,6 @@
       register: k3s_nodes
       changed_when: false
       failed_when: k3s_nodes.rc != 0 or k3s_nodes.stdout_lines | length != 1
-
-    - name: Select the K3s node address
-      ansible.builtin.set_fact:
-        k3s_node_ip: "{{ k3s_node_address.stdout.split()[0] }}"
-        k3s_ipv6: "{{ ':' in k3s_node_address.stdout.split()[0] }}"
 
     - name: Write OpenShell Helm values
       ansible.builtin.copy:
@@ -208,8 +187,9 @@
           - --timeout=300s
       changed_when: false
 
-    # An environment's feature layers put the gateway values they need here
-    # (runtimes/k3s-fixture.nix: `gateway` and `kubernetes.values`).
+    # Feature layers put the chart values they need here
+    # (runtimes/k3s-fixture.nix: `kubernetes.values`), and so do fixtures
+    # (k3s-content-guard.yaml).
     - name: Find the environment's Helm values
       ansible.builtin.find:
         paths: /etc/openshell-test/helm-values.d

@@ -217,6 +217,7 @@ let
       guestInputs
       mkLayer
       unit
+      testEnvFile
       ;
   };
 in

@@ -204,7 +204,6 @@ in
   (k3sInstaller {
     name = "k3s-middleware-http-hooks";
     fixtures = [ "content-guard" ];
-    values = [ "${ansible}/playbooks/files/k3s-values-content-guard.yaml" ];
     inputs.content_guard_binary = "test-fixtures/${muslTarget}/supervisor-middleware-content-guard";
   })
   # A one-member shared supervisor pool that tests scale with Helm.

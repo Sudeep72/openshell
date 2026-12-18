@@ -34,7 +34,9 @@ let
     "container"
     "driverSettings"
   ];
-  k3sFields = commonFields ++ [ "kubernetes" ];
+  runtimeFields = lib.genAttrs engines (_: engineFields) // {
+    k3s = commonFields ++ [ "kubernetes" ];
+  };
   kubernetesFields = [
     "namespace"
     "manifests"
@@ -44,6 +46,11 @@ let
     "images"
     "values"
   ];
+  # Fields whose own fields are checked too.
+  nestedFields = {
+    container = containerFields;
+    kubernetes = kubernetesFields;
+  };
 
 in
 declaration: target:
@@ -62,19 +69,22 @@ let
   validate =
     runtime: impl:
     let
-      allowed =
-        if builtins.elem runtime engines then
-          engineFields
-        else if runtime == "k3s" then
-          k3sFields
-        else
-          commonFields;
+      allowed = if runtime == null then commonFields else runtimeFields.${runtime};
       unknown = lib.subtractLists allowed (builtins.attrNames impl);
-      unknownContainer = lib.subtractLists containerFields (builtins.attrNames (impl.container or { }));
-      unknownKubernetes = lib.subtractLists kubernetesFields (
-        builtins.attrNames (impl.kubernetes or { })
-      );
       prefix = if runtime == null then "" else "${runtime}.";
+      nested = lib.filter (field: impl ? ${field}) (builtins.attrNames nestedFields);
+      checkNested =
+        field:
+        let
+          unknownNested = lib.subtractLists nestedFields.${field} (builtins.attrNames impl.${field});
+        in
+        if !builtins.isAttrs impl.${field} then
+          fail "${prefix}${field} must be an attribute set"
+        else if unknownNested != [ ] then
+          fail "unknown ${field} field ${prefix}${field}.${builtins.head unknownNested}"
+        else
+          true;
+      kubernetes = impl.kubernetes or { };
     in
     if !builtins.isAttrs impl then
       fail "${runtime} must be an implementation attribute set"
@@ -84,12 +94,12 @@ let
       fail "unknown field ${prefix}${builtins.head unknown}"
     else if impl ? driverSettings && builtins.match "[a-z0-9][a-z0-9-]*" name == null then
       fail "${prefix}driverSettings requires a feature name matching ^[a-z0-9][a-z0-9-]*$"
-    else if impl ? container && !builtins.isAttrs impl.container then
-      fail "${prefix}container must be an attribute set"
-    else if unknownContainer != [ ] then
-      fail "unknown container field ${prefix}container.${builtins.head unknownContainer}"
-    else if unknownKubernetes != [ ] then
-      fail "unknown kubernetes field ${prefix}kubernetes.${builtins.head unknownKubernetes}"
+    else if !builtins.all checkNested nested then
+      false
+    else if kubernetes ? manifests && kubernetes ? chart then
+      fail "${prefix}kubernetes has both manifests and a chart; give one"
+    else if !(kubernetes ? namespace) && (kubernetes ? chart || kubernetes ? ready) then
+      fail "${prefix}kubernetes.namespace is needed for a chart or ready workloads"
     else
       true;
 
@@ -119,7 +129,7 @@ let
   };
 
   kubernetesSpec = lib.optionalAttrs (feature ? kubernetes) (k3sFixture {
-    inherit name fail;
+    inherit name;
     inherit (feature) kubernetes;
   });
 
@@ -141,6 +151,7 @@ else
     else
       validate null body;
   {
+    inherit name;
     layers = lib.optional (!empty) (mkLayer {
       name =
         "feature-${name}"
@@ -164,5 +175,5 @@ else
     install = feature.install or null;
     # OpenShell chart values, which mkEnvironment checks don't collide with
     # another feature's.
-    helmValues = kubernetesSpec.values or { };
+    helmValues = kubernetesSpec.helmValues or { };
   }

@@ -70,9 +70,7 @@ in
     ];
     kubernetes = {
       manifests = [
-        (pkgs.writeText "otlp-k3s.yaml" (
-          builtins.replaceStrings [ "@image@" ] [ image.ref ] (builtins.readFile ./k3s.yaml)
-        ))
+        (pkgs.replaceVars ./k3s.yaml { image = image.ref; })
       ];
       images = [ image ];
       ready = [ "deployment/openshell-test-otlp" ];
