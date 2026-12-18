@@ -6,8 +6,9 @@ position: 8
 ---
 
 Use Istio alongside OpenShell's supervisor-enforced workload network policy.
-This guide configures an experimental Istio CNI sidecar deployment and explains
-what additional integration ambient mode requires.
+Prefer ambient mode when you can implement and verify its required lifecycle
+controls. If your deployment requires sidecars, use the experimental Istio CNI
+configuration below and review its compatibility limits and trade-offs.
 
 <Note>
 The sidecar example requires a gateway build containing the experimental
@@ -20,12 +21,17 @@ versions for the gateway, supervisor, and sandbox runtime.
 
 ## Choose a mesh mode
 
-Select a mode based on its deployment and policy-lifecycle requirements.
+Ambient keeps mesh proxies, their credentials, and their management listeners
+outside workload Pods. This reduces the mesh components exposed to a compromised
+workload. CNI sidecars place the proxy in the workload Pod. The admission contract
+protects its token mounts, but its loopback management interfaces remain reachable
+from workload processes. See [Proxy management listeners](#proxy-management-listeners)
+for the accepted exposure.
 
 | Mode | Integration required | Compatibility |
 | --- | --- | --- |
-| Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | Experimental option for dedicated supervisors; the example keeps the gateway outside the mesh. |
-| Ambient | Workload DNS-capture setting, supervisor mesh guards, and lifecycle-managed pair-specific HBONE allowances | Requires external policy-lifecycle management, which the standard chart does not provision. |
+| Ambient | Workload DNS-capture setting, supervisor mesh guards, and lifecycle-managed pair-specific HBONE allowances | Preferred when those controls are implemented and verified. The standard chart does not provision the required policy-lifecycle management. |
+| Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | Experimental compatibility option when sidecars are required. Uses dedicated supervisors, accepts shared-loopback management exposure, and keeps the gateway outside the mesh. |
 | Sidecars with `istio-init` | Root init container with `NET_ADMIN` and `NET_RAW` | Not recommended for OpenShell sandboxes; use Istio CNI. |
 
 <Warning>
@@ -37,10 +43,10 @@ configure traffic redirection outside the workload Pod without granting those
 capabilities to its containers.
 </Warning>
 
-Use the CNI sidecar procedure below to configure the administrator-owned admission
-contract. Ambient avoids an injected proxy token in the workload Pod, but it needs
-a separate design for mesh-policy activation, drift, and cleanup. Other service
-meshes require separate verification of injection and connectivity.
+For ambient, implement the [ambient-mode requirements](#understand-ambient-mode-requirements)
+before enabling mesh transport. The runnable example below configures CNI sidecars;
+it does not install the ambient lifecycle integration. Other service meshes
+require separate verification of injection and connectivity.
 
 ## Preserve the supervisor boundary
 
