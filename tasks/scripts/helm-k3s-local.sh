@@ -5,7 +5,7 @@
 
 # Local k3s for Helm / Skaffold workflows using k3d. macOS gets k3d from mise;
 # Linux users should install k3d explicitly or point tests at an existing cluster.
-# Requires Docker running. Writes merged kubeconfig to HELM_K3S_KUBECONFIG or $KUBECONFIG or ./kubeconfig.
+# Requires Docker or Podman running. Writes merged kubeconfig to HELM_K3S_KUBECONFIG or $KUBECONFIG or ./kubeconfig.
 #
 # Multi-worktree: the cluster name is derived from the last component of the current
 # git branch (e.g. branch "kube-support/local-dev/tmutch" → cluster "openshell-dev-tmutch").
@@ -67,16 +67,17 @@ fi
 
 usage() {
   cat >&2 <<EOF
-usage: $(basename "$0") <create|delete|start|stop|status|register|forward>
+usage: $(basename "$0") <create|delete|start|stop|status|register|forward|gateway>
 
 Environment:
+  CONTAINER_ENGINE             docker or podman (default: Docker when running, else Podman)
   HELM_K3S_CLUSTER_NAME        k3d cluster name (default: openshell-dev-<branch-suffix>)
                                Each git worktree gets its own cluster derived from its branch name.
                                Override to share a single cluster across worktrees.
   HELM_K3S_KUBECONFIG          kubeconfig file to write/merge (default: repo kubeconfig or \$KUBECONFIG)
   HELM_K3S_LB_HOST_PORT        Host port mapped to load balancer port 80 (default: 8080)
   HELM_K3S_PRELOAD_SANDBOX_IMAGE
-                               Sandbox image to docker pull and import into k3d
+                               Sandbox image to pull and import into k3d
                                (default: ${DEFAULT_SANDBOX_PRELOAD_IMAGE}; set empty to skip)
   HELM_K3S_COLLECTOR_IMAGE     Image used for the local OTLP receiver and trace UI
                                (default: mcr.microsoft.com/dotnet/aspire-dashboard:latest)
@@ -86,7 +87,7 @@ Environment:
   HELM_K3S_GATEWAY_NAME        CLI gateway registration name
                                (default: worktree-specific k3d cluster name)
 
-macOS uses k3d from mise (Docker required). Linux can use this flow only when
+macOS uses k3d from mise (Docker or Podman required). Linux can use this flow only when
 k3d is installed explicitly; otherwise use an existing cluster context.
 Pair with: mise run helm:skaffold:dev
 EOF
@@ -102,15 +103,62 @@ require_supported_os() {
   esac
 }
 
-require_docker() {
-  if ! command -v docker >/dev/null 2>&1; then
-    echo "error: Docker is required for k3d. Install Docker Desktop (macOS) or Docker Engine (Linux)." >&2
-    exit 1
+engine_running() {
+  command -v "$1" >/dev/null 2>&1 && "$1" info >/dev/null 2>&1
+}
+
+# Path of Podman's Docker-compatible API socket on this host.
+podman_socket() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    podman machine inspect --format '{{.ConnectionInfo.PodmanSocket.Path}}' 2>/dev/null
+  else
+    podman info --format '{{.Host.RemoteSocket.Path}}' 2>/dev/null
   fi
-  if ! docker info >/dev/null 2>&1; then
-    echo "error: Docker does not appear to be running." >&2
-    exit 1
+}
+
+# Choose the engine k3d and image builds use: CONTAINER_ENGINE if set, else
+# Docker when it is running, else Podman. k3d only speaks the Docker API, so
+# for Podman point DOCKER_HOST at its compatible socket. Exported so Skaffold
+# and the image build scripts use the same engine.
+select_engine() {
+  local engine="${CONTAINER_ENGINE:-}"
+  if [[ -z "${engine}" ]]; then
+    if engine_running docker; then
+      engine=docker
+    elif engine_running podman; then
+      engine=podman
+    else
+      echo "error: k3d needs a running Docker or Podman. Start one, or set CONTAINER_ENGINE=docker|podman." >&2
+      exit 1
+    fi
   fi
+
+  case "${engine}" in
+    docker)
+      if ! engine_running docker; then
+        echo "error: Docker does not appear to be running." >&2
+        exit 1
+      fi
+      ;;
+    podman)
+      if ! engine_running podman; then
+        echo "error: Podman does not appear to be running. On macOS, run: podman machine start" >&2
+        exit 1
+      fi
+      local socket
+      socket="$(podman_socket)"
+      if [[ -z "${socket}" || ! -S "${socket}" ]]; then
+        echo "error: cannot find Podman's API socket; set DOCKER_HOST to it." >&2
+        exit 1
+      fi
+      export DOCKER_HOST="${DOCKER_HOST:-unix://${socket}}"
+      ;;
+    *)
+      echo "error: CONTAINER_ENGINE=${engine} is invalid; expected docker or podman" >&2
+      exit 1
+      ;;
+  esac
+  export CONTAINER_ENGINE="${engine}"
 }
 
 require_k3d() {
@@ -289,7 +337,7 @@ configure_ghcr_credentials() {
     "${GITHUB_USERNAME}" "${GITHUB_PAT}")"
 
   local -a nodes=()
-  while IFS= read -r _node; do nodes+=("$_node"); done < <(docker ps --format '{{.Names}}' \
+  while IFS= read -r _node; do nodes+=("$_node"); done < <("${CONTAINER_ENGINE}" ps --format '{{.Names}}' \
     --filter "name=k3d-${CLUSTER_NAME}-server-" 2>/dev/null || true)
 
   if [[ ${#nodes[@]} -eq 0 ]]; then
@@ -299,8 +347,8 @@ configure_ghcr_credentials() {
 
   for node in "${nodes[@]}"; do
     printf '%s\n' "${registries_content}" \
-      | docker exec -i "${node}" sh -c 'mkdir -p /etc/rancher/k3s && cat > /etc/rancher/k3s/registries.yaml'
-    docker exec "${node}" kill -SIGHUP 1
+      | "${CONTAINER_ENGINE}" exec -i "${node}" sh -c 'mkdir -p /etc/rancher/k3s && cat > /etc/rancher/k3s/registries.yaml'
+    "${CONTAINER_ENGINE}" exec "${node}" kill -SIGHUP 1
     echo "  Configured ghcr.io credentials on ${node}"
   done
 }
@@ -308,11 +356,11 @@ configure_ghcr_credentials() {
 cluster_has_image() {
   local image="$1"
   local -a nodes=()
-  while IFS= read -r _node; do nodes+=("$_node"); done < <(docker ps --format '{{.Names}}' \
+  while IFS= read -r _node; do nodes+=("$_node"); done < <("${CONTAINER_ENGINE}" ps --format '{{.Names}}' \
     --filter "name=k3d-${CLUSTER_NAME}-server-" 2>/dev/null || true)
 
   for node in "${nodes[@]}"; do
-    if docker exec "${node}" sh -c 'ctr -n k8s.io images list -q | grep -Fxq "$1"' sh "${image}"; then
+    if "${CONTAINER_ENGINE}" exec "${node}" sh -c 'ctr -n k8s.io images list -q | grep -Fxq "$1"' sh "${image}"; then
       return 0
     fi
   done
@@ -322,12 +370,12 @@ cluster_has_image() {
 
 cluster_image_platform() {
   local -a nodes=()
-  while IFS= read -r _node; do nodes+=("$_node"); done < <(docker ps --format '{{.Names}}' \
+  while IFS= read -r _node; do nodes+=("$_node"); done < <("${CONTAINER_ENGINE}" ps --format '{{.Names}}' \
     --filter "name=k3d-${CLUSTER_NAME}-server-" 2>/dev/null || true)
 
   if [[ ${#nodes[@]} -gt 0 ]]; then
     local platform
-    platform="$(docker inspect \
+    platform="$("${CONTAINER_ENGINE}" inspect \
       --format '{{.ImageManifestDescriptor.platform.os}}/{{.ImageManifestDescriptor.platform.architecture}}' \
       "${nodes[0]}" 2>/dev/null || true)"
     if [[ "${platform}" != "/" && -n "${platform}" ]]; then
@@ -358,18 +406,18 @@ preload_sandbox_image() {
   platform="$(cluster_image_platform)"
   echo "Preloading sandbox image into k3d cluster: ${PRELOAD_SANDBOX_IMAGE}"
   echo "Sandbox image platform: ${platform}"
-  if ! docker image inspect "${PRELOAD_SANDBOX_IMAGE}" >/dev/null 2>&1; then
+  if ! "${CONTAINER_ENGINE}" image inspect "${PRELOAD_SANDBOX_IMAGE}" >/dev/null 2>&1; then
     echo "Pulling sandbox image..."
-    docker pull --platform "${platform}" "${PRELOAD_SANDBOX_IMAGE}"
+    "${CONTAINER_ENGINE}" pull --platform "${platform}" "${PRELOAD_SANDBOX_IMAGE}"
   fi
 
   # Save without --platform: the platform-specific pull already constrained the
   # local image, and --platform fails on OCI index (multi-arch) manifests.
   tmp="$(mktemp "${TMPDIR:-/tmp}/openshell-sandbox-image.XXXXXX")"
-  if ! docker image save -o "${tmp}" "${PRELOAD_SANDBOX_IMAGE}"; then
+  if ! "${CONTAINER_ENGINE}" image save -o "${tmp}" "${PRELOAD_SANDBOX_IMAGE}"; then
     echo "Pulling sandbox image for ${platform}..."
-    docker pull --platform "${platform}" "${PRELOAD_SANDBOX_IMAGE}"
-    docker image save -o "${tmp}" "${PRELOAD_SANDBOX_IMAGE}"
+    "${CONTAINER_ENGINE}" pull --platform "${platform}" "${PRELOAD_SANDBOX_IMAGE}"
+    "${CONTAINER_ENGINE}" image save -o "${tmp}" "${PRELOAD_SANDBOX_IMAGE}"
   fi
 
   if ! k3d image import "${tmp}" --cluster "${CLUSTER_NAME}"; then
@@ -382,7 +430,7 @@ preload_sandbox_image() {
 
 cmd_create() {
   require_supported_os
-  require_docker
+  select_engine
   require_k3d
 
   if (( ${#CLUSTER_NAME} > K3D_CLUSTER_NAME_MAX )); then
@@ -425,6 +473,7 @@ EOF
 cmd_delete() {
   require_supported_os
   require_k3d
+  select_engine
   if k3d_cluster_exists; then
     k3d cluster delete "${CLUSTER_NAME}"
     echo "Deleted k3d cluster '${CLUSTER_NAME}'."
@@ -436,18 +485,21 @@ cmd_delete() {
 cmd_start() {
   require_supported_os
   require_k3d
+  select_engine
   k3d cluster start "${CLUSTER_NAME}"
 }
 
 cmd_stop() {
   require_supported_os
   require_k3d
+  select_engine
   k3d cluster stop "${CLUSTER_NAME}"
 }
 
 cmd_status() {
   require_supported_os
   require_k3d
+  select_engine
   k3d cluster list
 }
 
@@ -552,6 +604,15 @@ cmd_forward() {
   done
 }
 
+# Create or start the cluster, deploy this checkout with Skaffold, register the
+# gateway, and forward it. One process, so every step uses the same engine.
+cmd_gateway() {
+  cmd_create
+  (cd "${ROOT}/deploy/helm/openshell" && skaffold run)
+  register_local_gateway
+  cmd_forward
+}
+
 main() {
   local sub="${1:-}"
   case "${sub}" in
@@ -562,6 +623,7 @@ main() {
     status) cmd_status ;;
     register) register_local_gateway ;;
     forward) cmd_forward ;;
+    gateway) cmd_gateway ;;
     -h | --help | help | "") usage ; [[ -n "${sub}" ]] || exit 1 ;;
     *)
       echo "error: unknown command '${sub}'" >&2

@@ -349,7 +349,8 @@ mise run gateway
 mise run sandbox
 ```
 
-`mise run gateway` needs Docker. It creates or starts this worktree's k3d
+`mise run gateway` needs Docker or Podman; it uses Docker when it is running,
+and `CONTAINER_ENGINE=podman` selects Podman. It creates or starts this worktree's k3d
 cluster, builds the gateway, supervisor, and sandbox images from your checkout,
 deploys them with the Helm chart, registers the gateway with the CLI, and
 forwards it to `127.0.0.1:8090` until you press Ctrl-C. The cluster keeps

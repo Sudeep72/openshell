@@ -4,10 +4,5 @@
 
 ["gateway"]
 description = "Deploy a development gateway to a local k3s cluster and forward it to 127.0.0.1:8090"
-run = [
-  "tasks/scripts/helm-k3s-local.sh create",
-  "cd deploy/helm/openshell && skaffold run",
-  "tasks/scripts/helm-k3s-local.sh register",
-  "tasks/scripts/helm-k3s-local.sh forward",
-]
+run = "tasks/scripts/helm-k3s-local.sh gateway"
 run_windows = "echo Skipping gateway: the local k3s gateway is not supported on native Windows. See WINDOWS.md."

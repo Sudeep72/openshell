@@ -14,7 +14,11 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 
 ## Prerequisites
 
-- Docker Desktop (macOS) or Docker Engine (Linux) running
+- Docker, or rootful Podman (on macOS, a rootful `podman machine`), running. The
+  `helm:k3s:*` tasks and `mise run gateway` use Docker when it is running; set
+  `CONTAINER_ENGINE=podman` to choose Podman. For Podman, they point k3d's `DOCKER_HOST`
+  at Podman's API socket. The `helm:skaffold:*` tasks don't do this, so export
+  `DOCKER_HOST` and `CONTAINER_ENGINE=podman` yourself before running them.
 - `mise install` completed (provides `k3d`, `kubectl`, `skaffold`, `helm`)
 
 ---
@@ -25,8 +29,8 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 mise run gateway
 ```
 
-Runs `helm:k3s:create`, a one-shot `skaffold run`, `helm-k3s-local.sh register`, and
-`helm:k3s:forward` in order. The forward stays in the foreground; the cluster keeps running
+Runs `helm-k3s-local.sh gateway`, which does `helm:k3s:create`, a one-shot `skaffold run`,
+`register`, and `helm:k3s:forward` in one process with one container engine. The forward stays in the foreground; the cluster keeps running
 after Ctrl-C. Use the steps below to run them separately or to change options.
 
 ---
