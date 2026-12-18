@@ -260,6 +260,12 @@ build_component_for_arch() {
     if [[ -n "${OPENSHELL_CARGO_VERSION:-}" ]]; then
       export GIT_DIR=/nonexistent
     fi
+    # openshell-core compiles in IMAGE_TAG only when OPENSHELL_IMAGE_TAG is
+    # unset. Drop it otherwise, so a changing image tag does not make cargo
+    # rebuild the workspace.
+    if [[ -n "${OPENSHELL_IMAGE_TAG:-}" ]]; then
+      unset IMAGE_TAG
+    fi
     if [[ -n "$build_rustflags" ]]; then
       export RUSTFLAGS="$build_rustflags"
     fi

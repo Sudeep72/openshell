@@ -343,7 +343,21 @@ For native Windows, use the [Windows build and runtime instructions](WINDOWS.md)
 ```bash
 # One-time trust
 mise trust
+
+# Run a development gateway, then a sandbox on it from another shell
+mise run gateway
+mise run sandbox
 ```
+
+`mise run gateway` needs Docker. It creates or starts this worktree's k3d
+cluster, builds the gateway, supervisor, and sandbox images from your checkout,
+deploys them with the Helm chart, registers the gateway with the CLI, and
+forwards it to `127.0.0.1:8090` until you press Ctrl-C. The cluster keeps
+running; run the task again to deploy new changes, and use
+`mise run helm:k3s:delete` to remove the cluster. The
+[`helm-dev-environment`](.agents/skills/helm-dev-environment/SKILL.md) skill
+covers the underlying tasks and options. Docker, Podman, and VM gateways are
+developed in [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the
@@ -433,6 +447,7 @@ These are the primary `mise` tasks for day-to-day development:
 
 | Task                 | Purpose                                                 |
 | -------------------- | ------------------------------------------------------- |
+| `mise run gateway`   | Deploy a development gateway to a local k3s cluster     |
 | `mise run sandbox`   | Create or reconnect to the dev sandbox                  |
 | `mise run test`      | Default test suite                                      |
 | `mise run ci`        | Full local CI checks (lint, compile/type checks, tests) |
