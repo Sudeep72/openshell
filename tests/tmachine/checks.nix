@@ -6,6 +6,7 @@
   assemble,
   library,
   bases,
+  environments,
   features,
 }:
 {
@@ -112,6 +113,53 @@ in
           consumerFile
         ];
       };
+      withHooks =
+        install: extra:
+        library.mkEnvironment {
+          name = "hook-test";
+          base = bases.ubuntu;
+          inherit install;
+          features = [
+            {
+              name = "hook";
+              install = extra;
+            }
+          ];
+        };
+      hooksAgree =
+        field: value:
+        (builtins.tryEval (withHooks { ${field}.key = "first"; } { ${field}.key = value; })).success;
+      fixture = "${./checks.nix}";
+      plain = builtins.unsafeDiscardStringContext fixture;
+      sharesFixture =
+        first: second:
+        let
+          shared = withHooks { inputs.file = first; } { inputs.file = second; };
+          file = shared.install.inputs.file;
+        in
+        file == fixture && builtins.getContext file == builtins.getContext fixture;
+      words =
+        rootless:
+        builtins.head
+          (layers.applyFeature
+            {
+              name = "words";
+              podman.container = {
+                name = "words";
+                image.ref = "example";
+                args = [
+                  "first word"
+                  ""
+                  "last"
+                ];
+                ready = "true";
+              };
+            }
+            {
+              runtime = "podman";
+              inherit rootless;
+            }
+          ).layers;
       k3sConsumer = library.mkEnvironment {
         name = "k3s-consumer";
         base = bases.ubuntu-k3s;
@@ -129,7 +177,7 @@ in
         ];
       };
       duplicateImage =
-        zstd:
+        path: zstd:
         library.mkEnvironment {
           name = "duplicate-image";
           base = bases.ubuntu // {
@@ -139,18 +187,46 @@ in
                 src = ./checks.nix;
               }
               {
-                path = "fixture";
+                inherit path zstd;
                 src = ./checks.nix;
-                inherit zstd;
               }
             ];
           };
         };
     in
-    assert (builtins.tryEval (duplicateImage false).disk.drvPath).success;
-    assert !(builtins.tryEval (duplicateImage true).disk.drvPath).success;
+    # Evaluate even the environments outside the CI matrix without building them.
+    assert builtins.deepSeq (map (env: env.drvPath) (builtins.attrValues environments)) true;
+    assert (builtins.tryEval (duplicateImage "fixture" false).disk.drvPath).success;
+    assert !(builtins.tryEval (duplicateImage "fixture" true).disk.drvPath).success;
+    assert lib.all (path: !(builtins.tryEval (duplicateImage path false).disk.drvPath).success) [
+      "./fixture"
+      "/fixture"
+      "a/../fixture"
+      "a//fixture"
+      "fixture/"
+    ];
+    assert !(builtins.tryEval (withHooks { } { playbook = [ ]; })).success;
+    assert sharesFixture ./checks.nix fixture;
+    assert sharesFixture plain ./checks.nix;
+    assert sharesFixture ./checks.nix plain;
+    assert expect (
+      consumerFile
+      // {
+        files = [
+          {
+            path = "etc/test";
+            contents = "oops";
+          }
+        ];
+      }
+    ) "none" false;
     assert local.install.vars.mode == "local" && local.images == [ ];
     assert cluster.install == null && cluster.images == split.k3s.images;
+    assert hooksAgree "inputs" "first";
+    assert !(hooksAgree "inputs" "other");
+    assert !(hooksAgree "vars" "other");
+    assert expect features.config-push "k3s" false;
+    assert expect features.middleware-http-hooks "k3s" false;
     assert expect split "none" false;
     assert expect (split // { files = [ ]; }) "docker" false;
     assert expect (split // { podman.fiels = [ ]; }) "docker" false;
@@ -247,9 +323,15 @@ in
         ${assemble.archive "dirs" [
           private
           child
+          (words false)
+          (words true)
         ]}
         mkdir -m 0711 etc
         tar -xpf layers.tar
+        for unit in etc/containers/systemd/words.container home/tmachine/.config/containers/systemd/words.container; do
+          grep -Fx 'Exec="first word" ''${TMACHINE_EMPTY_ARG} "last"' "$unit"
+          grep -Fx 'Environment=TMACHINE_EMPTY_ARG=' "$unit"
+        done
         test "$(stat -c %a etc)" = 711
         test "$(stat -c %a opt)" = 755
         test "$(cat opt/private/added)" = ok

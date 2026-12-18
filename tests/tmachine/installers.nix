@@ -63,6 +63,7 @@ let
         }
         // pkgs.lib.mapAttrs' (name: pkgs.lib.nameValuePair "openshell_k3s_test_env_${name}") testEnv;
     };
+  sandboxNodeSelectorValues = "${ansible}/playbooks/files/k3s-values-sandbox-node-selector.yaml";
   serviceRouterInstaller =
     name: shared:
     k3sInstaller {
@@ -70,6 +71,7 @@ let
       fixtures = [
         "app-listener-tls"
         "service-router-pki"
+        "envoy-gateway"
       ];
       values = [
         "${ansible}/playbooks/files/k3s-values-app-listener.yaml"
@@ -139,21 +141,29 @@ let
 
 in
 [
-  (k3sInstaller { name = "k3s"; })
+  (k3sInstaller {
+    name = "k3s";
+    values = [ sandboxNodeSelectorValues ];
+  })
   (k3sInstaller {
     name = "k3s-ha";
     fixtures = [ "postgres" ];
-    values = [ "${ansible}/playbooks/files/k3s-values-ha.yaml" ];
+    values = [
+      "${ansible}/playbooks/files/k3s-values-ha.yaml"
+      sandboxNodeSelectorValues
+    ];
     tls = true;
   })
   # The default install on the other Agent Sandbox releases CI tests.
   (k3sInstaller {
     name = "k3s-agent-sandbox-v1alpha1";
     agentSandbox = "v1alpha1";
+    values = [ sandboxNodeSelectorValues ];
   })
   (k3sInstaller {
     name = "k3s-agent-sandbox-v1";
     agentSandbox = "v1";
+    values = [ sandboxNodeSelectorValues ];
   })
   # A six-member shared supervisor pool behind the HA gateway. The shared
   # supervisor requires gateway TLS.

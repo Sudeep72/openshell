@@ -168,6 +168,7 @@ let
     driver-config = containerBases;
     ipv6 = k3sBases;
     keycloak = containerBases ++ k3sBases;
+    mcp-conformance = [ "ubuntu-k3s" ];
     middleware-http-hooks = dockerBases;
     oidc = dockerBases ++ k3sBases;
     otlp = podmanBases ++ k3sBases;
@@ -236,6 +237,7 @@ in
   inherit testRunner testRunnerUnwrapped;
   testRunnerPrebuilt = core.testRunner;
   checks = import ./checks.nix {
+    inherit (core) environments;
     inherit
       assemble
       pkgs

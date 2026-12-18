@@ -50,6 +50,21 @@ rec {
       };
       featureList = lib.flatten features;
       applied = map (feature: applyFeature feature target) featureList;
+      checkFields =
+        kind: fields: item:
+        let
+          unknown = lib.subtractLists fields (builtins.attrNames item);
+        in
+        if unknown == [ ] then
+          item
+        else
+          throw "environment ${name}: unknown ${kind}.${builtins.head unknown}";
+      checkImage = checkFields "images" [
+        "path"
+        "src"
+        "zstd"
+      ];
+      invalidPart = part: part == "" || part == "." || part == "..";
       # k3s implementations give OpenShell's chart values in their own files,
       # and Helm keeps only the last value at a path (a list is replaced
       # whole), so two features must not set the same path.
@@ -85,11 +100,14 @@ rec {
       # One entry per path; the same path from two layers must be the same
       # file.
       imageList = lib.foldl' (
-        acc: entry:
+        acc: imageEntry:
         let
+          entry = checkImage imageEntry;
           seen = lib.findFirst (other: other.path == entry.path) null acc;
         in
-        if seen == null then
+        if lib.any invalidPart (lib.splitString "/" entry.path) then
+          throw "environment ${name}: expected a canonical relative inputs path, got ${entry.path}"
+        else if seen == null then
           acc ++ [ entry ]
         else if
           toString seen.src == toString entry.src && (seen.zstd or false) == (entry.zstd or false)
@@ -99,23 +117,51 @@ rec {
           throw "environment ${name}: two features put different files at ${entry.path} on the inputs disk"
       ) [ ] (base.images or [ ] ++ lib.concatMap (a: a.images or [ ]) applied);
       inputs = if imageList == [ ] then null else mkInputsDisk imageList;
-      hooks = lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied);
+      checkHook = checkFields "install" [
+        "playbooks"
+        "inputs"
+        "vars"
+      ];
+      hooks = map checkHook (
+        lib.filter (hook: hook != null) ([ install ] ++ map (a: a.install or null) applied)
+      );
+      mergeHookValues =
+        field:
+        lib.zipAttrsWith (
+          key: values:
+          let
+            first = builtins.head values;
+            rest = builtins.tail values;
+          in
+          if !lib.all (v: builtins.toJSON v == builtins.toJSON first) rest then
+            throw "environment ${name}: conflicting install.${field}.${key}"
+          else if field == "inputs" && rest != [ ] then
+            # Equal filenames can carry different Nix store dependencies.
+            lib.foldl' (path: v: builtins.appendContext path (builtins.getContext "${v}")) "${first}" rest
+          else
+            first
+        ) (map (hook: hook.${field} or { }) hooks);
       mergedInstall = {
         playbooks = lib.concatMap (hook: hook.playbooks or [ ]) hooks;
-        inputs = lib.foldl' (acc: hook: acc // hook.inputs or { }) { } hooks;
-        vars = lib.foldl' (acc: hook: acc // hook.vars or { }) { } hooks;
+        inputs = mergeHookValues "inputs";
+        vars = mergeHookValues "vars";
       };
     in
     assert lib.assertMsg (helmConflicts == [ ]) "environment ${name}: ${builtins.head helmConflicts}";
-    {
-      inherit name;
-      disk = assemble.mkBootFiles {
-        name = "tmachine-env-${name}";
-        inherit image inputs;
-        layers = base.layers ++ lib.concatMap (a: a.layers) applied;
-      };
-    }
-    // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; };
+    builtins.deepSeq mergedInstall.inputs (
+      builtins.deepSeq mergedInstall.vars (
+        {
+          inherit name;
+          disk = assemble.mkBootFiles {
+            # .github/actions/setup-nix/action.yml excludes this prefix from Cachix.
+            name = "tmachine-env-${name}";
+            inherit image inputs;
+            layers = base.layers ++ lib.concatMap (a: a.layers) applied;
+          };
+        }
+        // lib.optionalAttrs (hooks != [ ]) { install = mergedInstall; }
+      )
+    );
 
   # A repository's tmachine: its config and the `tmachine` and
   # `openshell-test-runner` wrappers.
@@ -160,7 +206,7 @@ rec {
         text = ''
           root=$(git rev-parse --show-toplevel)
           # nix comes from PATH: the wrappers run under `nix run`.
-          exec nix build --no-link --print-out-paths "$root#${envsAttr}.$1"
+          exec nix build --out-link "$TMACHINE_ENVIRONMENT_OUT_LINK" --print-out-paths "$root#${envsAttr}.$1"
         '';
       };
 

@@ -76,6 +76,7 @@ pub struct Session {
     vm: QemuVm,
     _image: QemuImage,
     _dir: TempDir,
+    _environment: EnvironmentDisk,
 }
 
 impl Session {
@@ -100,6 +101,7 @@ impl Session {
             vm,
             _image: image,
             _dir: dir,
+            _environment: env_disk.clone(),
         })
     }
 

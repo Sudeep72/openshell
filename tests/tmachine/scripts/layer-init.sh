@@ -4,8 +4,15 @@
 # hasn't discovered units or started anything from the installed packages.
 set -eu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-trap 'echo "tmachine: layer extraction failed" >&2; sync; reboot -f' EXIT
+trap 'echo "tmachine: layer extraction failed" >&2; sync; poweroff -f' EXIT
 [ -e /proc/cmdline ] || mount -t proc proc /proc
+# A guest reboot reuses QEMU's original kernel command line and drives.
+if [ -f /etc/tmachine-layers ]; then
+    case " $(cat /proc/cmdline) " in
+        *" tmachine.layers=$(cat /etc/tmachine-layers) "*) exec /sbin/init ;;
+        *) echo "tmachine: unexpected layer marker" >&2; exit 1 ;;
+    esac
+fi
 [ -d /sys/block ] || mount -t sysfs sysfs /sys
 [ -b /dev/vda ] || mount -t devtmpfs devtmpfs /dev
 

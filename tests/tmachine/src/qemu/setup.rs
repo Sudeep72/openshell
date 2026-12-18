@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use blake3::Hasher;
@@ -23,6 +24,8 @@ pub struct EnvironmentDisk {
     pub(super) root_args: String,
     pub(super) layers: String,
     inputs: Option<PathBuf>,
+    // The Nix resolver places its GC root here. Session keeps a clone alive.
+    _root: Option<Arc<tempfile::TempDir>>,
 }
 
 impl EnvironmentDisk {
@@ -77,6 +80,7 @@ impl EnvironmentDisk {
             dir,
             layers,
             inputs,
+            _root: None,
             root_args,
         })
     }
@@ -100,8 +104,13 @@ impl EnvironmentDisk {
     }
 
     async fn resolve_with(resolver: &Path, environment: &str) -> Result<Self> {
+        let root = tempfile::tempdir().context("create environment GC root directory")?;
         let output = tokio::process::Command::new(resolver)
             .kill_on_drop(true)
+            .env(
+                "TMACHINE_ENVIRONMENT_OUT_LINK",
+                root.path().join("environment"),
+            )
             .arg(environment)
             .stdin(Stdio::null())
             .stderr(Stdio::inherit())
@@ -125,7 +134,9 @@ impl EnvironmentDisk {
                 resolver.display()
             );
         };
-        Self::open(dir.trim())
+        let mut disk = Self::open(dir.trim())?;
+        disk._root = Some(Arc::new(root));
+        Ok(disk)
     }
 
     pub fn path(&self) -> &Path {
@@ -220,13 +231,20 @@ mod tests {
         // Prints the directory only for the expected name, passed as one
         // argument even with shell metacharacters in it.
         let script = format!(
-            "[ \"$#\" = 1 ] && [ \"$1\" = 'a b;$(x)' ] && echo {}",
+            "ln -s {0} \"$TMACHINE_ENVIRONMENT_OUT_LINK\" && echo \"$TMACHINE_ENVIRONMENT_OUT_LINK\" > {0}/link && [ \"$#\" = 1 ] && [ \"$1\" = 'a b;$(x)' ] && echo {0}",
             env.path().display()
         );
         let disk = EnvironmentDisk::resolve_with(&resolver(bin.path(), &script), "a b;$(x)")
             .await
             .unwrap();
         assert_eq!(disk.path(), env.path().canonicalize().unwrap());
+        let link = std::fs::read_to_string(env.path().join("link")).unwrap();
+        let link = Path::new(link.trim());
+        let session = disk.clone();
+        drop(disk);
+        assert!(link.is_symlink());
+        drop(session);
+        assert!(!link.is_symlink());
     }
 
     #[tokio::test]

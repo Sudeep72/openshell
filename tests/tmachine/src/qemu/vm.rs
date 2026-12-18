@@ -269,7 +269,6 @@ fn command(
             .arg("virtio-blk-pci,drive=layers,serial=tmachine-layers");
     }
     command
-        .arg("-no-reboot")
         .arg("-device")
         .arg("virtio-rng-pci")
         // A unique local IPv6 prefix instead of user networking's default

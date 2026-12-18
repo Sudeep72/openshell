@@ -2,8 +2,13 @@
 
 CI runs the suite on k3s with the `k3s-middleware-http-hooks` installer, which
 starts the content-guard example on the node and registers it for supervisors.
-Build the inputs, including the guard binary, with `nix run .#build-artifacts`,
-then run:
+Build the inputs:
+
+```shell
+nix run .#build-artifacts
+```
+
+Run the suite:
 
 ```shell
 nix run .#openshell-test-runner -- run \
@@ -12,10 +17,8 @@ nix run .#openshell-test-runner -- run \
 ```
 
 `ubuntu-docker-rootful-middleware-http-hooks` does the same for the Docker
-driver with the `binaries` installer.
+driver with the `binaries` installer; [stage a gateway with Docker support](../../../tmachine/README.md#docker-and-podman-environments) first.
 
-The environment sets `OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` to the name
-registered in the gateway (typically `content-guard-example`). The suite fails
-if it is missing. The gateway and supervisor must be able to reach the guard,
-and the sandbox must be able to reach an upstream hosted by the test process
-at `host.openshell.internal`.
+`OPENSHELL_TEST_CONTENT_GUARD_REGISTRATION` must name the registered guard.
+The gateway and supervisor must reach it, and the sandbox must reach the test
+server at `host.openshell.internal`.
