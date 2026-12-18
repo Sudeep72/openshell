@@ -819,10 +819,10 @@ impl Default for KubernetesComputeConfig {
 }
 
 impl KubernetesComputeConfig {
-    /// Gateway-coordinated dedicated supervisors can host template warm pools.
-    pub fn validate_dedicated_warm_supervision(&self) -> Result<(), String> {
+    /// Dedicated supervisor pods serve readiness on port 5501.
+    pub fn validate_dedicated_supervision(&self) -> Result<(), String> {
         if self.sandbox_runtime.boundary_port == crate::sandbox_runtime::CONTROL_HEALTH_PORT {
-            return Err("dedicated warm supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
+            return Err("dedicated supervisors reserve port 5501 for readiness; choose another sandbox_runtime.boundary_port".into());
         }
         Ok(())
     }
@@ -845,6 +845,9 @@ impl KubernetesComputeConfig {
         self.validate_bootstrap_windows()?;
         self.validate_warm_pools()?;
         self.validate_supervisor_topology()?;
+        if self.shared_supervisor.is_none() {
+            self.validate_dedicated_supervision()?;
+        }
         self.validate_workspace_mode()?;
         self.validate_workspace_sizes()?;
         self.validate_provider_spiffe_workload_api_socket_path()?;
@@ -1612,14 +1615,13 @@ mod tests {
     }
 
     #[test]
-    fn dedicated_warm_boundary_cannot_use_readiness_port() {
+    fn dedicated_boundary_cannot_use_readiness_port() {
         let mut config = KubernetesComputeConfig::default();
-        assert!(config.validate_dedicated_warm_supervision().is_ok());
+        assert!(config.validate_configuration().is_ok());
         config.sandbox_runtime.boundary_port = crate::sandbox_runtime::CONTROL_HEALTH_PORT;
-        assert!(config.validate_warm_pools().is_ok());
         assert!(
             config
-                .validate_dedicated_warm_supervision()
+                .validate_configuration()
                 .unwrap_err()
                 .contains("5501")
         );
