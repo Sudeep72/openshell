@@ -349,16 +349,13 @@ mise run gateway
 mise run sandbox
 ```
 
-`mise run gateway` needs the `docker` CLI, pointed at Docker or rootful
-Podman; with Podman Desktop, run `docker context use podman`. It creates or starts this worktree's k3d
-cluster, builds the gateway, supervisor, and sandbox images from your checkout,
-deploys them with the Helm chart, registers the gateway with the CLI, and
-forwards it to `127.0.0.1:8090` until you press Ctrl-C. The cluster keeps
-running; run the task again to deploy new changes, and use
-`mise run helm:k3s:delete` to remove the cluster. The
+`mise run gateway` deploys your checkout to this worktree's local k3s cluster
+and forwards the gateway to `127.0.0.1:8090` until you press Ctrl-C. The
+cluster keeps running; run the task again to deploy changes, and
+`mise run helm:k3s:delete` to remove it. See the
 [`helm-dev-environment`](.agents/skills/helm-dev-environment/SKILL.md) skill
-covers the underlying tasks and options. Docker, Podman, and VM gateways are
-developed in [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
+for requirements and options. The Docker, Podman, and VM compute drivers live
+in [ai-openshell/desktop](https://github.com/ai-openshell/desktop).
 
 The workspace build, check, lint, and test tasks (`build:rust:workspace`,
 `rust:check`, `rust:lint`, `test:rust`) and CI Branch Checks enable the

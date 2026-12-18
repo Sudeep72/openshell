@@ -185,7 +185,6 @@ build_component_for_arch() {
   local binary_path
   local cargo_output_dir
   local build_rustflags
-  local incremental
   local manifest="${ROOT}/Cargo.toml"
 
   resolve_component "$component"
@@ -235,14 +234,6 @@ build_component_for_arch() {
     cargo_env=(env -u RUSTC_WRAPPER)
   fi
 
-  # Local image loops opt into incremental release builds. sccache refuses
-  # CARGO_INCREMENTAL and cannot cache incremental output, so drop it here.
-  incremental=0
-  if [[ "${OPENSHELL_CARGO_INCREMENTAL:-0}" == "1" ]]; then
-    incremental=1
-    cargo_env=(env -u RUSTC_WRAPPER)
-  fi
-
   echo "Building ${binary} for linux/${arch} (${build_target}, libc: ${target_libc})..."
   mise x -- rustup target add "$target" >/dev/null 2>&1 || true
 
@@ -270,15 +261,19 @@ build_component_for_arch() {
       export GIT_DIR=/nonexistent
     fi
     # openshell-core compiles in IMAGE_TAG only when OPENSHELL_IMAGE_TAG is
-    # unset. Drop it otherwise, so a changing image tag does not make cargo
-    # rebuild the workspace.
+    # unset (default_supervisor_image_tag in openshell-core/src/config.rs).
+    # Drop it otherwise, so a changing image tag does not make cargo rebuild
+    # the workspace.
     if [[ -n "${OPENSHELL_IMAGE_TAG:-}" ]]; then
       unset IMAGE_TAG
     fi
     if [[ -n "$build_rustflags" ]]; then
       export RUSTFLAGS="$build_rustflags"
     fi
-    CARGO_INCREMENTAL="$incremental" mise x -- ${cargo_env[@]+"${cargo_env[@]}"} "${cargo_subcommand[@]}" "${args[@]}"
+    # sccache rejects CARGO_INCREMENTAL. Release builds are non-incremental
+    # unless the caller sets CARGO_PROFILE_RELEASE_INCREMENTAL, which sccache
+    # accepts and passes through uncached.
+    mise x -- env -u CARGO_INCREMENTAL ${cargo_env[@]+"${cargo_env[@]}"} "${cargo_subcommand[@]}" "${args[@]}"
   )
 
   cargo_output_dir="$(cd "$ROOT" && mise x -- cargo metadata --manifest-path "$manifest" --format-version=1 --no-deps | jq -er '.target_directory')"

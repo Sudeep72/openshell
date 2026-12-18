@@ -1,15 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Local dev: builds gateway, sandbox, and supervisor images via tasks/scripts/docker-build-image.sh,
-# which first stages Rust binaries natively on the host (using cargo / cargo-zigbuild
+# Local dev: builds gateway, sandbox, and supervisor images via tasks/scripts/skaffold-build-image.sh,
+# which runs tasks/scripts/docker-build-image.sh with local-build settings. That
+# first stages Rust binaries natively on the host (using cargo / cargo-zigbuild
 # when cross-compiling) and then builds the image from the prebuilt binary. This
 # mirrors CI and is faster than compiling inside Docker on every rebuild because
 # the host's cargo target cache and sccache are reused across iterations.
-# OPENSHELL_IMAGE_TAG=dev keeps Skaffold's changing image tag out of the
-# compiled binaries; the chart sets the supervisor and sandbox images.
-# OPENSHELL_CARGO_INCREMENTAL=1 builds release binaries incrementally without
-# sccache, so a one-line gateway change rebuilds in seconds instead of minutes.
 # Image names carry docker.io/ because Podman lists local images fully
 # qualified, and k3d image import matches the requested name exactly apart
 # from stripping that prefix for Docker.
@@ -32,13 +29,7 @@ build:
     - image: docker.io/openshell/gateway
       context: ../../..
       custom:
-        buildCommand: |
-          CONTAINER_ENGINE_TARGET=local-k8s-cluster \
-          OPENSHELL_IMAGE_TAG=dev \
-          OPENSHELL_CARGO_INCREMENTAL=1 \
-          IMAGE_NAME="${IMAGE%:*}" \
-          IMAGE_TAG="${IMAGE##*:}" \
-          tasks/scripts/docker-build-image.sh gateway
+        buildCommand: tasks/scripts/skaffold-build-image.sh
         dependencies:
           paths:
             - Cargo.toml
@@ -47,17 +38,12 @@ build:
             - proto/**
             - deploy/docker/Dockerfile.gateway
             - tasks/scripts/docker-build-image.sh
+            - tasks/scripts/skaffold-build-image.sh
             - tasks/scripts/stage-prebuilt-binaries.sh
     - image: docker.io/openshell/supervisor
       context: ../../..
       custom:
-        buildCommand: |
-          CONTAINER_ENGINE_TARGET=local-k8s-cluster \
-          OPENSHELL_IMAGE_TAG=dev \
-          OPENSHELL_CARGO_INCREMENTAL=1 \
-          IMAGE_NAME="${IMAGE%:*}" \
-          IMAGE_TAG="${IMAGE##*:}" \
-          tasks/scripts/docker-build-image.sh supervisor
+        buildCommand: tasks/scripts/skaffold-build-image.sh
         dependencies:
           paths:
             - Cargo.toml
@@ -66,17 +52,12 @@ build:
             - proto/**
             - deploy/docker/Dockerfile.supervisor
             - tasks/scripts/docker-build-image.sh
+            - tasks/scripts/skaffold-build-image.sh
             - tasks/scripts/stage-prebuilt-binaries.sh
     - image: docker.io/openshell/sandbox
       context: ../../..
       custom:
-        buildCommand: |
-          CONTAINER_ENGINE_TARGET=local-k8s-cluster \
-          OPENSHELL_IMAGE_TAG=dev \
-          OPENSHELL_CARGO_INCREMENTAL=1 \
-          IMAGE_NAME="${IMAGE%:*}" \
-          IMAGE_TAG="${IMAGE##*:}" \
-          tasks/scripts/docker-build-image.sh sandbox
+        buildCommand: tasks/scripts/skaffold-build-image.sh
         dependencies:
           paths:
             - Cargo.toml
@@ -85,6 +66,7 @@ build:
             - proto/**
             - deploy/docker/Dockerfile.sandbox
             - tasks/scripts/docker-build-image.sh
+            - tasks/scripts/skaffold-build-image.sh
             - tasks/scripts/stage-prebuilt-binaries.sh
 deploy:
   helm:

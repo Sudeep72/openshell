@@ -30,8 +30,7 @@ The stack is: **k3d** (Docker-backed k3s) for the cluster, **Skaffold** for imag
 mise run gateway
 ```
 
-Runs `helm:k3s:create`, a one-shot `skaffold run`, `helm-k3s-local.sh register`, and
-`helm:k3s:forward` in order. The forward stays in the foreground; the cluster keeps running
+Runs `helm:k3s:create`, `helm:skaffold:run`, and `helm:k3s:forward` in order. The forward stays in the foreground; the cluster keeps running
 after Ctrl-C. Use the steps below to run them separately or to change options.
 
 ---
