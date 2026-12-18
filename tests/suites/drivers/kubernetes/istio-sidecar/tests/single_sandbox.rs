@@ -8,6 +8,7 @@ use testkit::policy::Endpoint as _;
 use testkit::{Context, Result, policy};
 
 const PROBE: &str = include_str!("../fixtures/probe.py");
+const MANAGEMENT_POSITIVE_CONTROL: &str = include_str!("../fixtures/management_positive.py");
 const APP: &str = "from http.server import HTTPServer,SimpleHTTPRequestHandler; HTTPServer(('127.0.0.1',8888),SimpleHTTPRequestHandler).serve_forever()";
 
 fn main() -> std::process::ExitCode {
@@ -215,6 +216,7 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
             "istiod": testkit::required_env("OPENSHELL_TEST_ISTIOD_IP", "Istiod service IP")?,
             "forbidden": testkit::required_env("OPENSHELL_TEST_FORBIDDEN_IP", "forbidden receiver Pod IP")?,
             "supervisor": supervisor.status.as_ref().and_then(|status| status.pod_ip.as_deref()).expect("supervisor IP"),
+            "workload_ip": workload.status.as_ref().and_then(|status| status.pod_ip.as_deref()).expect("workload IP"),
         });
         let result = sandbox
             .exec(["python3", "-c", PROBE, &config.to_string()])
@@ -227,6 +229,29 @@ async fn single_sandbox_sidecar_preserves_supervisor_boundary(cx: &mut Context) 
         )
         .expect("write probe evidence");
         println!("generation {generation}: {observations}");
+        // This process is intentionally outside the workload mediation path.
+        // Prove that denial is enforced by the broker, not a stopped listener.
+        let management_control = kubectl(&[
+            "exec",
+            "-n",
+            namespace,
+            workload.metadata.name.as_deref().expect("workload name"),
+            "-c",
+            "agent",
+            "--",
+            "python3",
+            "-c",
+            MANAGEMENT_POSITIVE_CONTROL,
+        ])
+        .await?;
+        assert!(
+            management_control.contains("MANAGEMENT_LISTENERS_STILL_REACHABLE_OUTSIDE_MEDIATION")
+        );
+        std::fs::write(
+            output.join(format!("management-positive-{generation}.log")),
+            management_control,
+        )
+        .expect("write management positive control");
         let receiver = kubectl(&["logs", "-n", namespace, "upstream", "-c", "agent"]).await?;
         assert!(
             receiver.contains("/supervised"),

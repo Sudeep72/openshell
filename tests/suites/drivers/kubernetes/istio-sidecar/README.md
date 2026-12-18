@@ -7,11 +7,15 @@ gateway. It creates one sandbox, verifies supervisor mediation and credential
 isolation, repeats the checks after stop/start, and cleans up its sandbox.
 Testkit does not install Istio or the gateway. This suite is not in the CI matrix.
 
-The probe records read-only observations for proxy management ports
-15000/15020/15021/15090. Shared-loopback management visibility and proxy
-availability are accepted exposure; configuration dumps are not saved, and
-shutdown or other mutating management requests are not executed. Forwarding
-bypass and credential-isolation checks remain mandatory.
+Configure `trusted_sidecar.protected_ports = [15000, 15020, 15021, 15090]`
+in the gateway and use a matching sandbox runtime. The probe requires workload
+management-port connections to return permission errors, including blocking and
+nonblocking calls through loopback aliases, IPv6 address forms, and the Pod IP.
+Independent Kubernetes exec probes confirm the listeners remain healthy outside
+workload mediation. Configuration dumps are not saved, and shutdown or other
+mutating management requests are not executed. Forwarding bypass and
+credential-isolation checks remain mandatory. Port reservations apply to all
+destinations, including otherwise allowed remote services on those ports.
 Deployment examples and the setup guide are maintained separately under
 [the Istio documentation work](https://github.com/ai-openshell/openshell/issues/6611).
 

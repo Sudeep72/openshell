@@ -34,6 +34,10 @@ impl KubernetesComputeConfig {
 
 impl TrustedSidecarConfig {
     fn validate(&self) -> Result<(), String> {
+        openshell_sandbox_backend::boundary_protocol::validate_protected_ports(
+            &self.protected_ports,
+        )
+        .map_err(|error| format!("trusted_sidecar.protected_ports: {error}"))?;
         let name = |value: &str| {
             !value.is_empty()
                 && value.len() <= 63
@@ -663,6 +667,23 @@ mod tests {
                 "securityContext":{"runAsUser":1337,"runAsGroup":1337,"runAsNonRoot":true,"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]}},
                 "volumeMounts":[{"name":"proxy-token","mountPath":"/var/run/mesh"}]}]
         }})
+    }
+
+    #[test]
+    fn protected_ports_are_optional_bounded_and_cannot_disable_dns() {
+        let mut contract = contract();
+        assert!(contract.protected_ports.is_empty());
+        for ports in [
+            vec![0],
+            vec![53],
+            vec![12345, 12345],
+            (10000..10065).collect(),
+        ] {
+            contract.protected_ports = ports;
+            assert!(contract.validate().unwrap_err().contains("protected_ports"));
+        }
+        contract.protected_ports = vec![19000, 19020, 65535];
+        contract.validate().unwrap();
     }
 
     #[test]

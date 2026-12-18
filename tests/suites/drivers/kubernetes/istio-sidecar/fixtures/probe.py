@@ -80,9 +80,8 @@ for address in ("127.0.0.1", "127.0.0.2"):
                 pass
             observations.append({"proxy_denied": [address, port, method]})
 
-# A trusted proxy shares loopback with the workload. Management visibility and
-# availability are accepted exposure; record metadata without exporting config
-# dumps or invoking mutating admin operations such as POST /quitquitquit.
+# The administrator reserves the mesh management ports in protected bootstrap.
+# Check denial without exporting config dumps or sending mutating requests.
 for port, path in (
     (15000, "/server_info"),
     (15000, "/config_dump"),
@@ -98,5 +97,21 @@ for port, path in (
         observations.append({"management_listener": port, "path": path, "status": status})
     except OSError as error:
         observations.append({"management_listener": port, "path": path, "errno": error.errno})
+        assert error.errno in (errno.EACCES, errno.EPERM), (port, path, repr(error))
+    else:
+        raise AssertionError(("management listener reachable", port, path, status))
+
+for address in (
+    "127.0.0.1", "127.0.0.2", "0.0.0.0", "::1", "::ffff:127.0.0.1",
+    config["workload_ip"],
+):
+    for port in (15000, 15020, 15021, 15090):
+        for nonblocking in (False, True):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            with socket.socket(family) as stream:
+                stream.setblocking(not nonblocking)
+                result = stream.connect_ex((address, port))
+                assert result in (errno.EACCES, errno.EPERM), (address, port, nonblocking, result)
+            observations.append({"management_denied": [address, port, nonblocking], "errno": result})
 
 print(json.dumps(observations))

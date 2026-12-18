@@ -706,6 +706,7 @@ impl KubernetesComputeDriver {
                         host_gateway_ip: self.config.host_gateway_ip.parse().ok(),
                         workload_identity: workload_identity.clone(),
                         child_env: record.child_env.clone().into_iter().collect(),
+                        protected_ports: Vec::new(),
                     }
                     .provision_prepared()
                 },

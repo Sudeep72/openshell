@@ -524,6 +524,9 @@ pub struct TrustedSidecarConfig {
     pub token_path: String,
     pub token_mount_path: String,
     pub max_token_expiration_seconds: u32,
+    /// Workload-denied destination ports, including sidecar management listeners.
+    #[serde(default)]
+    pub protected_ports: Vec<u16>,
     /// Exact volume names the sidecar may mount. Private unless listed below.
     pub allowed_volumes: Vec<String>,
     /// Public metadata/CA volumes that may also be mounted by other containers.
