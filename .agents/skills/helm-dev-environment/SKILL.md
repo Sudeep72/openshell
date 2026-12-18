@@ -811,3 +811,7 @@ verification Pods. It uses the standard gateway's administrator-owned
 `trusted_sidecar` option. The opt-in testkit suite requires a prepared disposable
 gateway; the normal CI installer does not provision Istio. Keep private CLI
 profiles and test output separate from other development gateways.
+The example reserves management ports 15000/15020/15021/15090 through
+`trusted_sidecar.protected_ports` and requires a matching sandbox runtime.
+The suite checks mediated denials and independent listener positive controls;
+Kubernetes exec is used only for the latter, outside workload mediation.

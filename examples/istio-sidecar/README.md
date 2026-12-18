@@ -5,7 +5,8 @@
 Follow the [service-mesh guide](../../docs/kubernetes/service-mesh.mdx) for
 prerequisites, installation, verification, and limitations. Run commands from the
 checkout root. This example requires the experimental `trusted_sidecar` option;
-older gateway images reject the configuration. Use a gateway build that includes
+older gateway images reject the configuration. The matching sandbox runtime must
+also support protected management-port reservations. Use a gateway build that includes
 the OpenShell changes for this option; Istio itself needs no modification.
 
 | File | Purpose |

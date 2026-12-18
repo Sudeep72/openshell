@@ -12,6 +12,7 @@ gatewayConfig:
       token_path: istio-token
       token_mount_path: /var/run/secrets/tokens
       max_token_expiration_seconds: 43200
+      protected_ports: [15000, 15020, 15021, 15090]
       allowed_volumes:
       - workload-socket
       - credential-socket

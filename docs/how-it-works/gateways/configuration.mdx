@@ -2034,10 +2034,22 @@ validation helpers, but cannot serve as the approved proxy.
 | `token_volume` | The only projected ServiceAccount token volume; private to the approved sidecar |
 | `token_audience`, `token_path`, `token_mount_path` | Exact projected audience, token filename, and absolute mount location |
 | `max_token_expiration_seconds` | Maximum requested projection lifetime, between 600 and 43200 seconds; admitted `expirationSeconds` must also be at least 600 seconds |
+| `protected_ports` | Optional list of at most 64 unique workload-denied destination ports; excludes 0 and DNS port 53; defaults to empty |
 | `allowed_volumes` | Exact volume names the sidecar may mount, including the token volume |
 | `shared_volumes` | Optional subset containing only public metadata or CA volumes; the token volume cannot be shared |
 | `pod_labels`, `pod_annotations` | Optional administrator-owned injection metadata; reserved OpenShell and Agent Sandbox identity keys cannot be replaced |
 | `host_aliases` | Optional map from DNS hostname to control-plane IPv4 address |
+
+The driver copies `protected_ports` into protected runtime bootstrap. The sandbox
+broker rejects workload connections to those ports before local connection
+handling or supervisor relaying, including loopback aliases, IPv4-mapped IPv6,
+and Pod addresses. The reservation applies to every destination: it also blocks
+otherwise allowed remote services on those port numbers. Workload policy cannot
+override it. The native control port remains protected independently, and the
+workload DNS relay remains available. Changes take effect for new workload
+generations; stop/start existing sandboxes to apply them. Use a matching sandbox
+runtime build: older runtimes reject nonempty port reservations rather than
+silently ignoring them.
 
 All allowed sidecar volumes are private unless included in `shared_volumes`.
 Private mounts in another container, extra token projections, shared process

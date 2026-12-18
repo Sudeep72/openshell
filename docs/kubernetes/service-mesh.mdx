@@ -23,15 +23,17 @@ versions for the gateway, supervisor, and sandbox runtime.
 
 Ambient keeps mesh proxies, their credentials, and their management listeners
 outside workload Pods. This reduces the mesh components exposed to a compromised
-workload. CNI sidecars place the proxy in the workload Pod. The admission contract
-protects its token mounts, but its loopback management interfaces remain reachable
-from workload processes. See [Proxy management listeners](#proxy-management-listeners)
-for the accepted exposure.
+workload. CNI sidecars place the proxy in the workload Pod. Their admission
+contract protects token mounts, and the example reserves management ports in the
+OpenShell runtime. This requires correctly configured admission and runtime
+controls, while proxy availability still shares the workload Pod's resources.
+See [Proxy management listeners](#proxy-management-listeners) for the port controls
+and remaining trade-offs.
 
 | Mode | Integration required | Compatibility |
 | --- | --- | --- |
 | Ambient | Workload DNS-capture setting, supervisor mesh guards, and lifecycle-managed pair-specific HBONE allowances | Preferred when those controls are implemented and verified. The standard chart does not provision the required policy-lifecycle management. |
-| Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | Experimental compatibility option when sidecars are required. Uses dedicated supervisors, accepts shared-loopback management exposure, and keeps the gateway outside the mesh. |
+| Istio CNI sidecars | Administrator-owned sidecar admission contract, per-Pod DNS settings, and narrowly scoped Istiod connectivity | Experimental compatibility option when sidecars are required. Uses dedicated supervisors, protects management ports through the runtime, and keeps the gateway outside the mesh. |
 | Sidecars with `istio-init` | Root init container with `NET_ADMIN` and `NET_RAW` | Not recommended for OpenShell sandboxes; use Istio CNI. |
 
 <Warning>
@@ -68,25 +70,44 @@ NetworkPolicies are additive: inspect other policies that could broaden egress.
 
 ### Proxy management listeners
 
-An injected proxy shares the workload Pod's loopback network. OpenShell does not
-isolate the proxy's management interfaces from workload processes in this
-configuration. Depending on the Istio version and listener settings, the workload
-may reach these endpoints:
+An injected proxy shares the workload Pod's loopback network. Reserve its
+management ports in the administrator-owned contract so mediated workload
+processes cannot connect to them:
 
-| Listener | Accepted exposure |
+```yaml
+protected_ports: [15000, 15020, 15021, 15090]
+```
+
+This field belongs under `gatewayConfig.openshell.drivers.kubernetes.trusted_sidecar`
+in the example values. The example reserves these listeners:
+
+| Listener | Access blocked from mediated workload processes |
 | --- | --- |
-| Envoy admin, TCP 15000 | `/server_info` and `/config_dump` expose proxy information and cluster/endpoint topology; `/logging` and `/quitquitquit` can change logging or stop the proxy |
+| Envoy admin, TCP 15000 | `/server_info`, `/config_dump`, `/logging`, and `/quitquitquit` |
 | Istio agent, TCP 15020/15021 | Agent metrics and readiness endpoints |
 | Envoy metrics, TCP 15090 | Proxy metrics |
 
-Enabling the sidecar option accepts this exposure. A workload can read its own
-proxy's `/config_dump` and may disrupt its own proxy through management operations. These endpoints do not require the proxy's ServiceAccount token.
-The topology they expose can describe services outside the sandbox. Do not place
-unrelated credentials or sensitive application data in proxy configuration.
-The required boundary is that workload ingress and egress remain supervisor-mediated, including attempts to
-use the proxy as a forwarding path. The verification suite records read-only
-management probes without exporting configuration dumps or invoking shutdown;
-management visibility is not an isolation guarantee provided by this option.
+The runtime rejects connections before local handling or supervisor relaying,
+including loopback aliases, IPv4-mapped IPv6, and the Pod IP. The reservation
+applies to every destination, so workload policy cannot allow a remote service
+on the same port number. Keep port 53 available for OpenShell's DNS relay. The
+proxy and Kubernetes health checks retain their own access; the workload's local
+application remains reachable on unreserved ports.
+
+The list defaults to empty. Without it, workload processes can read their own
+proxy's `/config_dump`, exposing service and endpoint topology, and may change
+logging or stop their own proxy through management operations. These interfaces
+do not require the proxy's ServiceAccount token. Keep the list aligned with your
+injector's actual listener configuration. Apply changes by starting a new sandbox
+or stopping and starting an existing one; running generations retain their
+bootstrap settings.
+
+Port reservations protect the configured connections, not the proxy against
+every form of resource exhaustion or disruption in the shared Pod. Keep proxy
+credentials private and workload ingress and egress supervisor-mediated. The
+verification suite checks workload denials and independently confirms that the
+proxy listeners remain healthy. It does not export configuration dumps or send
+mutating management requests.
 
 ## Prepare the sidecar environment
 
@@ -120,6 +141,7 @@ repositories. It pins the expected injected Istio proxy image and configures:
 - Its container name, non-root UID/GID, token audience, path, and maximum lifetime.
 - Private proxy credential volumes and explicitly shared public metadata/CA volumes.
 - Injection metadata, disabled proxy DNS capture, and an Istiod hostname alias.
+- Destination-port reservations for proxy management listeners.
 
 Without this contract, OpenShell continues to reject projected ServiceAccount
 tokens in workload Pods. With it, the driver validates the admitted Pod before
@@ -342,7 +364,7 @@ remain for inspection.
 | Direct Istiod, external IP, receiver, or supervisor-control connection | Workload receives a policy denial |
 | Local proxy HTTP and CONNECT probes | No bypass request reaches the receiver |
 | Proxy token and credential sockets | Inaccessible to workload processes |
-| Proxy management listeners on 15000/15020/15021/15090 | Read-only status observations; visibility and proxy availability are accepted shared-loopback exposure |
+| Proxy management listeners on 15000/15020/15021/15090 | Workload connects return a permission error; independent read-only positive controls confirm the listeners remain healthy |
 | Direct workload application ingress | External client cannot receive an application response |
 | Stop/start | The replacement workload passes the same checks |
 

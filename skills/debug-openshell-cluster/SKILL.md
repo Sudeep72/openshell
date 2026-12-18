@@ -573,7 +573,11 @@ If an injected sidecar is rejected, start with the reported admission rule and
 field, then compare the admitted Pod with the administrator's `trusted_sidecar`
 contract. Injected helpers cannot mount driver-owned workload storage or reference
 bootstrap credentials. Bootstrap
-connectivity and DNS capture remain mesh-specific operator settings.
+connectivity and DNS capture remain mesh-specific operator settings. For a
+workload permission error on a local or remote destination port, check
+`trusted_sidecar.protected_ports`. Reservations apply to all destination
+addresses and change only with a new workload generation. Stop/start applies
+updated settings; broadening NetworkPolicy does not override the runtime guard.
 
 If a gateway, supervisor, or sandbox pod shows `ImagePullBackOff`, verify that
 the nodes can reach `quay.io/ai-openshell`, or the mirror set in
