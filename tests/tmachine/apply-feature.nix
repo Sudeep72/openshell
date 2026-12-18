@@ -4,7 +4,7 @@
   pkgs,
   mkLayer,
   fixtures,
-  # Renders a k3s implementation's `kubernetes` block (runtimes/k3s-fixture.nix).
+  # Renders a k3s implementation's cluster fields (runtimes/k3s-fixture.nix).
   k3sFixture,
 }:
 let
@@ -34,23 +34,22 @@ let
     "container"
     "driverSettings"
   ];
-  runtimeFields = lib.genAttrs engines (_: engineFields) // {
-    k3s = commonFields ++ [ "kubernetes" ];
-  };
-  kubernetesFields = [
+  # What a k3s implementation adds to the common fields; all of it relies on
+  # k3s (its auto-apply directory, Helm controller and airgap images).
+  clusterFields = [
     "namespace"
     "manifests"
-    "chart"
+    "helmChart"
     "ready"
     "setup"
-    "images"
-    "values"
+    "airgapImages"
+    "helmValues"
   ];
-  # Fields whose own fields are checked too.
-  nestedFields = {
-    container = containerFields;
-    kubernetes = kubernetesFields;
+  runtimeFields = lib.genAttrs engines (_: engineFields) // {
+    k3s = commonFields ++ clusterFields;
   };
+  # Fields whose own fields are checked too.
+  nestedFields.container = containerFields;
 
 in
 declaration: target:
@@ -84,7 +83,6 @@ let
           fail "unknown ${field} field ${prefix}${field}.${builtins.head unknownNested}"
         else
           true;
-      kubernetes = impl.kubernetes or { };
     in
     if !builtins.isAttrs impl then
       fail "${runtime} must be an implementation attribute set"
@@ -96,10 +94,10 @@ let
       fail "${prefix}driverSettings requires a feature name matching ^[a-z0-9][a-z0-9-]*$"
     else if !builtins.all checkNested nested then
       false
-    else if kubernetes ? manifests && kubernetes ? chart then
-      fail "${prefix}kubernetes has both manifests and a chart; give one"
-    else if !(kubernetes ? namespace) && (kubernetes ? chart || kubernetes ? ready) then
-      fail "${prefix}kubernetes.namespace is needed for a chart or ready workloads"
+    else if impl ? manifests && impl ? helmChart then
+      fail "${prefix}manifests and ${prefix}helmChart both given; give one"
+    else if !(impl ? namespace) && (impl ? helmChart || impl ? ready) then
+      fail "${prefix}namespace is needed for a helmChart or ready workloads"
     else
       true;
 
@@ -128,16 +126,16 @@ let
     mode = "0644";
   };
 
-  kubernetesSpec = lib.optionalAttrs (feature ? kubernetes) (k3sFixture {
+  clusterSpec = lib.optionalAttrs (target.runtime == "k3s") (k3sFixture {
     inherit name;
-    inherit (feature) kubernetes;
+    cluster = lib.getAttrs (lib.intersectLists clusterFields (builtins.attrNames feature)) feature;
   });
 
   files =
-    feature.files or [ ] ++ containerSpec.files or [ ] ++ kubernetesSpec.files or [ ] ++ driverFile;
+    feature.files or [ ] ++ containerSpec.files or [ ] ++ clusterSpec.files or [ ] ++ driverFile;
   dirs = feature.dirs or [ ] ++ containerSpec.dirs or [ ];
   symlinks = feature.symlinks or [ ];
-  units = feature.units or [ ] ++ containerSpec.units or [ ] ++ kubernetesSpec.units or [ ];
+  units = feature.units or [ ] ++ containerSpec.units or [ ] ++ clusterSpec.units or [ ];
   empty = files == [ ] && dirs == [ ] && symlinks == [ ] && units == [ ];
 in
 if runtimeSpecific && unexpected != [ ] then
@@ -171,9 +169,9 @@ else
         path = "${name}.tar";
         src = container.image;
       }
-      ++ kubernetesSpec.images or [ ];
+      ++ clusterSpec.images or [ ];
     install = feature.install or null;
     # OpenShell chart values, which mkEnvironment checks don't collide with
     # another feature's.
-    helmValues = kubernetesSpec.helmValues or { };
+    helmValues = clusterSpec.helmValues or { };
   }

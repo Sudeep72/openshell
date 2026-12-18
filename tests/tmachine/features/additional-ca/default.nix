@@ -51,33 +51,31 @@ in
       keyFile
       caEnv
     ];
-    kubernetes = {
-      namespace = "openshell";
-      manifests = [ "${ca}/configmap.json" ];
-      values = {
-        supervisor.network.additionalCaConfigMapName = configMap;
-        # The gateway trusts only this CA for its own outbound TLS.
-        server = {
-          extraEnv = [
-            {
-              name = "SSL_CERT_FILE";
-              value = "/etc/openshell-test-additional-ca/ca.crt";
-            }
-          ];
-          extraVolumes = [
-            {
-              name = "openshell-test-additional-ca";
-              configMap.name = configMap;
-            }
-          ];
-          extraVolumeMounts = [
-            {
-              name = "openshell-test-additional-ca";
-              mountPath = "/etc/openshell-test-additional-ca";
-              readOnly = true;
-            }
-          ];
-        };
+    namespace = "openshell";
+    manifests = [ "${ca}/configmap.json" ];
+    helmValues = {
+      supervisor.network.additionalCaConfigMapName = configMap;
+      # The gateway trusts only this CA for its own outbound TLS.
+      server = {
+        extraEnv = [
+          {
+            name = "SSL_CERT_FILE";
+            value = "/etc/openshell-test-additional-ca/ca.crt";
+          }
+        ];
+        extraVolumes = [
+          {
+            name = "openshell-test-additional-ca";
+            configMap.name = configMap;
+          }
+        ];
+        extraVolumeMounts = [
+          {
+            name = "openshell-test-additional-ca";
+            mountPath = "/etc/openshell-test-additional-ca";
+            readOnly = true;
+          }
+        ];
       };
     };
   };

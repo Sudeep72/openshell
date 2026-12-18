@@ -95,43 +95,41 @@ let
         testEnv // { OPENSHELL_TEST_KEYCLOAK_ISSUER = "https://${host}/realms/openshell"; }
       ))
     ];
-    kubernetes = {
-      namespace = "keycloak";
-      manifests = [
-        (pkgs.replaceVars ./k3s.yaml {
-          inherit address host;
-          image = image.ref;
-        })
+    namespace = "keycloak";
+    manifests = [
+      (pkgs.replaceVars ./k3s.yaml {
+        inherit address host;
+        image = image.ref;
+      })
+    ];
+    airgapImages = [ image ];
+    ready = [ "deployment/keycloak" ];
+    setup = pkgs.replaceVars ./k3s-setup.sh { inherit address host; };
+    # The gateway trusts only the Keycloak CA for its own outbound TLS,
+    # which covers OIDC discovery and the provider refresh token endpoint.
+    helmValues.server = {
+      extraEnv = [
+        {
+          name = "SSL_CERT_FILE";
+          value = "/etc/openshell-test-keycloak/ca.crt";
+        }
       ];
-      images = [ image ];
-      ready = [ "deployment/keycloak" ];
-      setup = pkgs.replaceVars ./k3s-setup.sh { inherit address host; };
-      # The gateway trusts only the Keycloak CA for its own outbound TLS,
-      # which covers OIDC discovery and the provider refresh token endpoint.
-      values.server = {
-        extraEnv = [
-          {
-            name = "SSL_CERT_FILE";
-            value = "/etc/openshell-test-keycloak/ca.crt";
-          }
-        ];
-        extraVolumes = [
-          {
-            name = "openshell-test-keycloak-ca";
-            hostPath = {
-              path = "/etc/openshell-test/keycloak/ca";
-              type = "Directory";
-            };
-          }
-        ];
-        extraVolumeMounts = [
-          {
-            name = "openshell-test-keycloak-ca";
-            mountPath = "/etc/openshell-test-keycloak";
-            readOnly = true;
-          }
-        ];
-      };
+      extraVolumes = [
+        {
+          name = "openshell-test-keycloak-ca";
+          hostPath = {
+            path = "/etc/openshell-test/keycloak/ca";
+            type = "Directory";
+          };
+        }
+      ];
+      extraVolumeMounts = [
+        {
+          name = "openshell-test-keycloak-ca";
+          mountPath = "/etc/openshell-test-keycloak";
+          readOnly = true;
+        }
+      ];
     };
   };
 in

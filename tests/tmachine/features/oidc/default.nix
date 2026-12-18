@@ -46,21 +46,19 @@ in
     };
     k3s = {
       files = [ plainUsers ];
-      kubernetes = {
-        namespace = "openshell";
-        manifests = [ "${tlsSecrets}/tls-secrets.yaml" ];
-        values.gatewayConfig = {
-          "openshell.gateway.oidc" = {
-            issuer = "https://keycloak.keycloak.svc.cluster.local/realms/openshell";
-            audience = "openshell-cli";
-            jwks_ttl_secs = 60;
-            roles_claim = "realm_access.roles";
-            admin_role = "openshell-admin";
-            user_role = "openshell-user";
-            scopes_claim = "scope";
-          };
-          "openshell.gateway.mtls_auth".operator_enabled = true;
+      namespace = "openshell";
+      manifests = [ "${tlsSecrets}/tls-secrets.yaml" ];
+      helmValues.gatewayConfig = {
+        "openshell.gateway.oidc" = {
+          issuer = "https://keycloak.keycloak.svc.cluster.local/realms/openshell";
+          audience = "openshell-cli";
+          jwks_ttl_secs = 60;
+          roles_claim = "realm_access.roles";
+          admin_role = "openshell-admin";
+          user_role = "openshell-user";
+          scopes_claim = "scope";
         };
+        "openshell.gateway.mtls_auth".operator_enabled = true;
       };
     };
   }

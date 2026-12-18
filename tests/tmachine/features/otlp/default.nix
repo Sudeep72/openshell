@@ -68,17 +68,15 @@ in
         OPENSHELL_TEST_OTLP_ENDPOINT = k3sEndpoint;
       })
     ];
-    kubernetes = {
-      manifests = [
-        (pkgs.replaceVars ./k3s.yaml { image = image.ref; })
-      ];
-      images = [ image ];
-      ready = [ "deployment/openshell-test-otlp" ];
-      namespace = "openshell";
-      values.gatewayConfig = {
-        "openshell.gateway.otlp".endpoint = k3sEndpoint;
-        "openshell.gateway.otlp.agent".enabled = true;
-      };
+    manifests = [
+      (pkgs.replaceVars ./k3s.yaml { image = image.ref; })
+    ];
+    airgapImages = [ image ];
+    ready = [ "deployment/openshell-test-otlp" ];
+    namespace = "openshell";
+    helmValues.gatewayConfig = {
+      "openshell.gateway.otlp".endpoint = k3sEndpoint;
+      "openshell.gateway.otlp.agent".enabled = true;
     };
   };
 }

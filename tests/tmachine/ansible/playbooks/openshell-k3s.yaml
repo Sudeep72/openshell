@@ -188,7 +188,7 @@
       changed_when: false
 
     # Feature layers put the chart values they need here
-    # (runtimes/k3s-fixture.nix: `kubernetes.values`), and so do fixtures
+    # (runtimes/k3s-fixture.nix: `helmValues`), and so do fixtures
     # (k3s-content-guard.yaml).
     - name: Find the environment's Helm values
       ansible.builtin.find:

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# A k3s implementation's `kubernetes` block (apply-feature.nix): its
-# manifests, or a HelmChart for its chart, in k3s's auto-apply directory,
-# its images for k3s to import, units that wait for its workloads and run
-# its `setup` once, and its OpenShell chart values as a Helm values file
-# that openshell-k3s.yaml applies.
+# A k3s implementation's cluster fields (apply-feature.nix): its manifests,
+# or a HelmChart for its helmChart, in k3s's auto-apply directory, its
+# airgapImages for k3s to import, units that wait for its workloads and run
+# its `setup` once, and its helmValues for OpenShell's chart as a Helm
+# values file that openshell-k3s.yaml applies.
 {
   pkgs,
   unit,
@@ -13,16 +13,16 @@
 # apply-feature.nix validates the block.
 {
   name,
-  kubernetes,
+  cluster,
 }:
 let
   lib = pkgs.lib;
-  namespace = kubernetes.namespace or null;
-  manifests = kubernetes.manifests or [ ];
-  chart = kubernetes.chart or null;
-  ready = kubernetes.ready or [ ];
-  setup = kubernetes.setup or null;
-  helmValues = kubernetes.values or { };
+  namespace = cluster.namespace or null;
+  manifests = cluster.manifests or [ ];
+  chart = cluster.helmChart or null;
+  ready = cluster.ready or [ ];
+  setup = cluster.setup or null;
+  helmValues = cluster.helmValues or { };
   kubectl = "/usr/local/bin/k3s kubectl";
   manifestDir = "var/lib/rancher/k3s/server/manifests";
   chartFile = "openshell-test-${name}.tgz";
@@ -147,5 +147,5 @@ in
       mode = "0755";
     };
   units = readyUnits ++ setupUnits;
-  images = map airgapImage (kubernetes.images or [ ]);
+  images = map airgapImage (cluster.airgapImages or [ ]);
 }

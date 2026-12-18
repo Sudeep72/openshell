@@ -264,45 +264,45 @@ in
       name = "typo";
       contianer = { };
     } "docker" false;
-    # k3s implementations: kubernetes fields are checked, and only k3s
-    # takes them; a chart with a setup script evaluates.
+    # k3s implementations: cluster fields are checked, and only k3s takes
+    # them; a chart with a setup script evaluates.
     assert expect {
       name = "typo";
-      k3s.kubernetes.manfests = [ ];
+      k3s.manfests = [ ];
     } "k3s" false;
     assert expect {
       name = "wrong-runtime";
-      docker.kubernetes = { };
+      docker.manifests = [ ];
     } "docker" false;
     assert expect {
       name = "both";
-      k3s.kubernetes = {
+      k3s = {
         namespace = "x";
         manifests = [ (pkgs.writeText "m.yaml" "") ];
-        chart.src = pkgs.writeText "c.tgz" "";
+        helmChart.src = pkgs.writeText "c.tgz" "";
       };
     } "k3s" false;
     assert expect {
       name = "no-namespace";
-      k3s.kubernetes.ready = [ "deployment/x" ];
+      k3s.ready = [ "deployment/x" ];
     } "k3s" false;
     assert expect {
       name = "chart";
-      k3s.kubernetes = {
+      k3s = {
         namespace = "x";
-        chart = {
+        helmChart = {
           src = pkgs.writeText "c.tgz" "";
           values.replicas = 1;
         };
         ready = [ "deployment/x" ];
         setup = pkgs.writeText "setup.sh" "";
-        values.gatewayConfig."openshell.gateway.otlp".endpoint = "http://x";
+        helmValues.gatewayConfig."openshell.gateway.otlp".endpoint = "http://x";
       };
     } "k3s" true;
     # k3s imports a k3s implementation's images.
     assert lib.assertMsg (
       map (image: image.path) (layers.applyFeature features.otlp targets.k3s).images == [
-        "k3s-airgap-images/${(builtins.head features.otlp.k3s.kubernetes.images).name}.zst"
+        "k3s-airgap-images/${(builtins.head features.otlp.k3s.airgapImages).name}.zst"
       ]
     ) "tmachine-layers: otlp's image isn't staged for k3s";
     # Two features setting the same chart value fail instead of one silently

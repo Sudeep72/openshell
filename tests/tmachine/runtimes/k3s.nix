@@ -193,7 +193,7 @@ in
     baseK3s
     airgapImage
     ;
-  # A k3s implementation's `kubernetes` block (apply-feature.nix).
+  # A k3s implementation's cluster fields (apply-feature.nix).
   fixture = import ./k3s-fixture.nix {
     inherit
       pkgs
