@@ -121,11 +121,7 @@ _ce_required_engine_from_local_cluster() {
 
   case "${context}" in
     k3d-*)
-      # k3d runs on Docker by default, or on Podman through DOCKER_HOST, so an
-      # explicit CONTAINER_ENGINE wins.
-      if [[ -z "${explicit_engine}" ]]; then
-        echo "docker"
-      fi
+      echo "docker"
       ;;
     kind-*)
       case "$(_ce_lower "${KIND_EXPERIMENTAL_PROVIDER:-}")" in
