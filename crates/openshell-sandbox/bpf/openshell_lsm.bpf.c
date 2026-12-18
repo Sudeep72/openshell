@@ -23,6 +23,7 @@ typedef __u32 dev_t;
 typedef __u16 umode_t;
 
 #define EPERM 1
+#define ENOMEM 12
 #define EACCES 13
 #define AF_UNIX 1
 #define AF_VSOCK 40
@@ -104,10 +105,8 @@ struct cred {
 
 struct task_struct {
     const struct cred *cred;
-    pid_t pid;
     pid_t tgid;
     struct task_struct *real_parent;
-    struct task_struct *group_leader;
     struct nsproxy *nsproxy;
 } __attribute__((preserve_access_index));
 
@@ -227,15 +226,19 @@ struct inode_key {
 // Upper bound on dentries and mounts visited per policy lookup.
 #define FS_WALK_MAX 64
 
-// Task lineage stored in BPF_MAP_TYPE_TASK_STORAGE.
-struct task_lineage {
-    __u32 parent_tgid;
-    __u32 flags;
+// Only shim setup may bypass filesystem policy. Both setup and exec must
+// be protected against other tasks until the kernel commits credentials.
+enum task_phase {
+    SHIM_THREAD,
+    SHIM_SETUP,
+    SHIM_EXEC,
+    WORKLOAD,
 };
 
-#define TASK_FLAG_SHIM 1U
-#define TASK_FLAG_WORKLOAD 2U
-#define TASK_FLAG_SHIM_LAUNCHING 4U
+struct task_lineage {
+    __u32 parent_tgid;
+    enum task_phase phase;
+};
 
 // Telemetry event types streamed over telemetry_rb.
 #define EVT_EXEC 1U
@@ -363,20 +366,20 @@ static __always_inline int current_is_shim(const struct seal_config *cfg) {
     return is_shim_tgid(cfg, tgid);
 }
 
-// Guest root-PID-namespace init (e.g. kata-agent in a Kata Containers VM,
-// where openshell-sandbox runs in a child container with shim_tgid > 1) is
-// part of the VM TCB and owns container teardown (SIGTERM/SIGKILL, vsock
-// ttrpc, and rootfs unmount). No workload process can ever have root tgid == 1.
-static __always_inline int current_is_guest_init(const struct seal_config *cfg) {
-    if (!cfg || cfg->shim_tgid <= 1) {
-        return 0;
-    }
-    __u32 tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
-    return tgid == 1 || (cfg->guest_parent_tgid != 0 && tgid == cfg->guest_parent_tgid);
+// Guest PID 1 and the shim's guest parent own teardown in a nested PID
+// namespace. Protect exactly the same identities we exempt.
+static __always_inline int is_guest_init_tgid(const struct seal_config *cfg, __u32 tgid) {
+    return cfg->shim_tgid > 1 &&
+           (tgid == 1 || (cfg->guest_parent_tgid != 0 && tgid == cfg->guest_parent_tgid));
 }
 
-static __always_inline int current_is_shim_or_guest_init(const struct seal_config *cfg) {
-    return current_is_shim(cfg) || current_is_guest_init(cfg);
+// Only for hooks that exempt both the shim and guest init.
+static __always_inline const struct seal_config *workload_seal(void) {
+    const struct seal_config *cfg = get_seal_cfg();
+    if (!cfg || !cfg->active)
+        return 0;
+    __u32 tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+    return is_shim_tgid(cfg, tgid) || is_guest_init_tgid(cfg, tgid) ? 0 : cfg;
 }
 
 static __always_inline int task_is_protected(const struct seal_config *cfg, struct task_struct *task) {
@@ -385,56 +388,35 @@ static __always_inline int task_is_protected(const struct seal_config *cfg, stru
     }
     pid_t tgid = 0;
     CORE_READ(tgid, task, tgid);
-    if (is_shim_tgid(cfg, (__u32)tgid) ||
+    if (is_shim_tgid(cfg, tgid) || is_guest_init_tgid(cfg, tgid) ||
         (cfg->holder_tgid != 0 && (__u32)tgid == cfg->holder_tgid)) {
         return 1;
     }
-    // Protect guest PID 1 (vm-init / kata-agent) and our guest parent so a
-    // workload process cannot ptrace/kill them to inherit guest_init exemptions.
-    if (cfg->shim_tgid > 1 &&
-        (tgid == 1 || (cfg->guest_parent_tgid != 0 && (__u32)tgid == cfg->guest_parent_tgid))) {
-        return 1;
-    }
-    // Protect shim-forked children during the fork-to-exec pre_exec window
-    // before they finish entering workload namespaces and dropping privileges.
     struct task_lineage *meta = bpf_task_storage_get(&task_meta, task, 0, 0);
-    if (meta && (meta->flags & TASK_FLAG_SHIM_LAUNCHING)) {
-        return 1;
-    }
-    return 0;
+    return meta && (meta->phase == SHIM_SETUP || meta->phase == SHIM_EXEC);
 }
 
-// Children the shim forked run trusted launch code (namespace entry, cgroup
-// placement) until exec, so workload filesystem policy starts at exec.
-static __always_inline int current_is_launching(void) {
+static __always_inline struct task_lineage *current_lineage(void) {
     struct task_struct *cur = bpf_get_current_task_btf();
-    if (!cur) {
-        return 0;
-    }
-    struct task_lineage *meta = bpf_task_storage_get(&task_meta, cur, 0, 0);
-    return meta && (meta->flags & TASK_FLAG_SHIM_LAUNCHING);
+    return cur ? bpf_task_storage_get(&task_meta, cur, 0, 0) : 0;
 }
 
-static __always_inline __u32 current_parent_tgid(void) {
-    struct task_struct *cur = bpf_get_current_task_btf();
-    if (!cur) {
-        return 0;
-    }
-    struct task_lineage *meta = bpf_task_storage_get(&task_meta, cur, 0, 0);
-    if (meta && meta->parent_tgid != 0) {
-        return meta->parent_tgid;
-    }
+static __always_inline int in_shim_setup(void) {
+    struct task_lineage *meta = current_lineage();
+    return meta && meta->phase == SHIM_SETUP;
+}
+
+static __always_inline __u32 real_parent_tgid(struct task_struct *task) {
     struct task_struct *parent = 0;
-    CORE_READ(parent, cur, real_parent);
-    if (!parent) {
-        return 0;
-    }
-    pid_t ptgid = 0;
-    CORE_READ(ptgid, parent, tgid);
-    return (__u32)ptgid;
+    pid_t tgid = 0;
+    if (task && !CORE_READ(parent, task, real_parent) && parent)
+        CORE_READ(tgid, parent, tgid);
+    return tgid > 0 ? (__u32)tgid : 0;
 }
 
-static __always_inline void emit_event(__u32 event_type, __u32 reason, __u32 dev, __u64 ino) {
+// A hook can deny at several points. Keep one copy of the ring-buffer
+// writer per program, off the successful access path.
+static __attribute__((noinline)) void emit_event(__u32 event_type, __u32 reason, __u32 dev, __u64 ino) {
     struct telemetry_event *evt = bpf_ringbuf_reserve(&telemetry_rb, sizeof(*evt), 0);
     if (!evt) {
         return;
@@ -444,10 +426,11 @@ static __always_inline void emit_event(__u32 event_type, __u32 reason, __u32 dev
     evt->reason = reason;
     evt->pid = (__u32)pid_tgid;
     evt->tgid = (__u32)(pid_tgid >> 32);
-    evt->ppid = current_parent_tgid();
+    struct task_struct *task = bpf_get_current_task_btf();
+    struct task_lineage *meta = task ? bpf_task_storage_get(&task_meta, task, 0, 0) : 0;
+    evt->ppid = meta && meta->parent_tgid ? meta->parent_tgid : real_parent_tgid(task);
     evt->uid = (__u32)bpf_get_current_uid_gid();
     const struct cred *cred = 0;
-    struct task_struct *task = bpf_get_current_task_btf();
     __u32 euid = ~0U, egid = ~0U;
     if (task && !CORE_READ(cred, task, cred) && cred) {
         CORE_READ(euid, cred, euid.val);
@@ -464,25 +447,35 @@ static __always_inline void emit_event(__u32 event_type, __u32 reason, __u32 dev
 
 static __always_inline __u32 current_net_inum(void) {
     struct task_struct *cur = bpf_get_current_task_btf();
-    if (!cur) {
-        return 0;
-    }
     struct nsproxy *nsp = 0;
-    CORE_READ(nsp, cur, nsproxy);
-    if (!nsp) {
-        return 0;
-    }
-    struct net *net_ns = 0;
-    CORE_READ(net_ns, nsp, net_ns);
-    if (!net_ns) {
-        return 0;
-    }
+    struct net *net = 0;
     unsigned int inum = 0;
-    CORE_READ(inum, net_ns, ns.inum);
-    return (__u32)inum;
+    if (!cur || CORE_READ(nsp, cur, nsproxy) || !nsp ||
+        CORE_READ(net, nsp, net_ns) || !net || CORE_READ(inum, net, ns.inum))
+        return 0;
+    return inum;
 }
 
-// Check if a dentry belongs to the runtime superblocks or protected freezer cgroup.
+static __always_inline unsigned long inode_number(struct inode *inode) {
+    unsigned long ino = 0;
+    if (inode)
+        CORE_READ(ino, inode, i_ino);
+    return ino;
+}
+
+static __always_inline int dentry_has_ino(struct dentry *dentry, __u64 ino) {
+    struct inode *inode = 0;
+    return dentry && !CORE_READ(inode, dentry, d_inode) && inode_number(inode) == ino;
+}
+
+static __always_inline int private_runtime_dev(const struct seal_config *cfg, dev_t dev) {
+    return dev && (dev == cfg->runtime_sb_dev || dev == cfg->state_sb_dev);
+}
+
+static __always_inline int runtime_files_dev(const struct seal_config *cfg, dev_t dev) {
+    return dev && (dev == cfg->runtime_tls_dev || dev == cfg->runtime_providers_dev);
+}
+
 static __always_inline int is_protected_runtime_dentry(
     const struct seal_config *cfg,
     struct dentry *dentry,
@@ -506,58 +499,40 @@ static __always_inline int is_protected_runtime_dentry(
 
     struct inode *inode = 0;
     CORE_READ(inode, dentry, d_inode);
-    unsigned long ino = 0;
-    if (inode) {
-        CORE_READ(ino, inode, i_ino);
-    }
-    *out_ino = (__u64)ino;
+    unsigned long ino = inode_number(inode);
+    *out_ino = ino;
 
     // Block ALL access (reads and writes) to the runtime-private tmpfs
     // (/run/openshell) and Kata bootstrap state superblock (/.openshell/state)
     // so bootstrap secrets cannot be read via open_by_handle_at.
-    if ((cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
-        (cfg->state_sb_dev != 0 && s_dev == cfg->state_sb_dev)) {
+    if (private_runtime_dev(cfg, s_dev)) {
         return SEAL_REASON_RUNTIME_FS;
     }
-    if (is_write &&
-        ((cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) ||
-         (cfg->runtime_tls_dev != 0 && s_dev == cfg->runtime_tls_dev) ||
-         (cfg->runtime_providers_dev != 0 && s_dev == cfg->runtime_providers_dev))) {
+    if (!is_write)
+        return 0;
+    if ((s_dev && s_dev == cfg->runtime_root_dev) || runtime_files_dev(cfg, s_dev)) {
         return SEAL_REASON_RUNTIME_FS;
     }
     // Block workload writes to sysfs (uevent_helper, device unbind, etc.).
     // cgroup2 under /sys/fs/cgroup has CGROUP2_SUPER_MAGIC and stays unaffected.
-    if (is_write && s_magic == SYSFS_MAGIC) {
+    if (s_magic == SYSFS_MAGIC) {
         return SEAL_REASON_RUNTIME_FS;
     }
     // Block workload writes to /proc/sys/* (core_pattern, modprobe, sysctls)
     // and /proc/sysrq-trigger while keeping /proc/<pid>/{uid_map,gid_map,...} writable.
-    if (is_write && s_magic == PROC_SUPER_MAGIC) {
+    if (s_magic == PROC_SUPER_MAGIC) {
         if (cfg->proc_sysrq_ino != 0 && ino == cfg->proc_sysrq_ino) {
             return SEAL_REASON_RUNTIME_FS;
         }
-        if (cfg->proc_sys_ino != 0) {
-            struct dentry *pcur = dentry;
-            for (int i = 0; i < 8; i++) {
-                if (!pcur) {
-                    break;
-                }
-                struct inode *pi = 0;
-                CORE_READ(pi, pcur, d_inode);
-                if (pi) {
-                    unsigned long pino = 0;
-                    CORE_READ(pino, pi, i_ino);
-                    if ((__u64)pino == cfg->proc_sys_ino) {
-                        return SEAL_REASON_RUNTIME_FS;
-                    }
-                }
-                struct dentry *pp = 0;
-                CORE_READ(pp, pcur, d_parent);
-                if (!pp || pp == pcur) {
-                    break;
-                }
-                pcur = pp;
-            }
+        struct dentry *cur = dentry;
+        for (int i = 0; cfg->proc_sys_ino && i < 8; i++) {
+            if (dentry_has_ino(cur, cfg->proc_sys_ino))
+                return SEAL_REASON_RUNTIME_FS;
+            struct dentry *parent = 0;
+            CORE_READ(parent, cur, d_parent);
+            if (!parent || parent == cur)
+                break;
+            cur = parent;
         }
     }
 
@@ -567,7 +542,7 @@ static __always_inline int is_protected_runtime_dentry(
     // cgroupns root directory (`openshell-workload/init`, S_IFDIR, e.g. for
     // `bwrap --ro-bind / /` remounting `/sys/fs/cgroup`) and everything under
     // `openshell-workload/init/*`.
-    if (is_write && cfg->freezer_cgroup_ino != 0 && s_magic == CGROUP2_SUPER_MAGIC) {
+    if (cfg->freezer_cgroup_ino != 0 && s_magic == CGROUP2_SUPER_MAGIC) {
         if (ino == cfg->freezer_cgroup_ino) {
             return SEAL_REASON_FREEZER;
         }
@@ -578,17 +553,8 @@ static __always_inline int is_protected_runtime_dentry(
         if ((mode & S_IFMT) != S_IFDIR) {
             struct dentry *parent = 0;
             CORE_READ(parent, dentry, d_parent);
-            if (parent && parent != dentry) {
-                struct inode *pi = 0;
-                CORE_READ(pi, parent, d_inode);
-                if (pi) {
-                    unsigned long pino = 0;
-                    CORE_READ(pino, pi, i_ino);
-                    if (pino == cfg->freezer_cgroup_ino) {
-                        return SEAL_REASON_FREEZER;
-                    }
-                }
-            }
+            if (parent != dentry && dentry_has_ino(parent, cfg->freezer_cgroup_ino))
+                return SEAL_REASON_FREEZER;
         }
     }
     return 0;
@@ -607,13 +573,7 @@ static __always_inline __u32 dentry_fs_rule(struct dentry *dentry, __u32 *matche
     }
     dev_t s_dev = 0;
     CORE_READ(s_dev, sb, s_dev);
-    unsigned long ino = 0;
-    CORE_READ(ino, inode, i_ino);
-    struct inode_key key = {
-        .dev = (__u32)s_dev,
-        ._pad = 0,
-        .ino = (__u64)ino,
-    };
+    struct inode_key key = { .dev = s_dev, .ino = inode_number(inode) };
     __u32 *rule = bpf_map_lookup_elem(&fs_rules, &key);
     if (!rule) {
         return FS_RULE_NONE;
@@ -659,45 +619,12 @@ static __always_inline int is_internal_dentry(struct dentry *dentry) {
     return 0;
 }
 
-// Walk dentry->d_parent within one mount looking for the most-specific rule.
-// Used by inode hooks, which have no vfsmount.
-static __always_inline __u32 lookup_fs_rule(struct dentry *dentry, __u32 *matched_dev, __u64 *matched_ino) {
-    struct dentry *cur = dentry;
-    for (int i = 0; i < FS_WALK_MAX; i++) {
-        if (!cur) {
-            return FS_RULE_NONE;
-        }
-        __u32 rule = dentry_fs_rule(cur, matched_dev, matched_ino);
-        if (rule != FS_RULE_NONE) {
-            return rule;
-        }
-        struct dentry *parent = 0;
-        CORE_READ(parent, cur, d_parent);
-        if (!parent || parent == cur) {
-            return FS_RULE_NONE;
-        }
-        cur = parent;
-    }
-    // Fail closed for writes when directory nesting exceeds the walk bound.
-    return FS_RULE_RO;
-}
-
-// Resolve the most-specific rule for a path. The walk follows d_parent to the
-// superblock root, which judges a bind mount by its source location. The
-// runtime keys the root of every mount the workload started with, so a walk
-// on those superblocks never needs to cross mounts. A filesystem the workload
-// mounted later inherits the rule of its mountpoint, as under Landlock.
-static __always_inline __u32 lookup_path_rule(
-    struct vfsmount *vfsmnt,
-    struct dentry *dentry,
-    __u32 *matched_dev,
-    __u64 *matched_ino
+// Walk to the superblock root so bind mounts keep their source policy.
+// Inode hooks have no mount and stop there. Path hooks can cross from a
+// workload-created filesystem to the mountpoint whose policy it inherits.
+static __always_inline __u32 lookup_fs_rule(
+    struct mount *mnt, struct dentry *dentry, __u32 *matched_dev, __u64 *matched_ino
 ) {
-    if (!vfsmnt) {
-        return FS_RULE_NONE;
-    }
-    struct mount *mnt =
-        (struct mount *)((char *)vfsmnt - __builtin_preserve_field_info(((struct mount *)0)->mnt, 0));
     struct dentry *cur = dentry;
     for (int i = 0; i < FS_WALK_MAX; i++) {
         if (!cur) {
@@ -713,7 +640,7 @@ static __always_inline __u32 lookup_path_rule(
             cur = parent;
             continue;
         }
-        if (on_policy_sb(cur)) {
+        if (!mnt || on_policy_sb(cur)) {
             return FS_RULE_NONE;
         }
         struct dentry *mnt_root = 0;
@@ -729,14 +656,25 @@ static __always_inline __u32 lookup_path_rule(
         CORE_READ(cur, mnt, mnt_mountpoint);
         mnt = up;
     }
-    return FS_RULE_DENY;
+    // At the walk bound, deny writes for inode hooks and all path access.
+    return mnt ? FS_RULE_DENY : FS_RULE_RO;
+}
+
+static __always_inline __u32 lookup_path_rule(
+    struct vfsmount *vfsmnt, struct dentry *dentry, __u32 *dev, __u64 *ino
+) {
+    if (!vfsmnt)
+        return FS_RULE_NONE;
+    struct mount *mnt =
+        (struct mount *)((char *)vfsmnt - __builtin_preserve_field_info(((struct mount *)0)->mnt, 0));
+    return lookup_fs_rule(mnt, dentry, dev, ino);
 }
 
 // Shared prologue for filesystem checks. Returns 1 when the caller is exempt,
 // -EPERM on a seal violation, and 0 when workload filesystem policy applies.
-static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, int exec, __u32 *dev, __u64 *ino) {
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, __u32 *dev, __u64 *ino) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg) {
         return 1;
     }
     int seal_reason = is_protected_runtime_dentry(cfg, dentry, is_write, dev, ino);
@@ -745,7 +683,7 @@ static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, in
         return -EPERM;
     }
     const struct policy_config *pcfg = get_policy_cfg();
-    if (!pcfg || !pcfg->fs_enabled || (!exec && current_is_launching())) {
+    if (!pcfg || !pcfg->fs_enabled || in_shim_setup()) {
         return 1;
     }
     return 0;
@@ -753,15 +691,15 @@ static __always_inline int check_fs_seal(struct dentry *dentry, int is_write, in
 
 // Explicit read-only and denied rules for inode hooks, which also see
 // kernel-internal operations such as overlayfs copy-up.
-static __always_inline int check_dentry_access(struct dentry *dentry, int is_write) {
+static __always_inline int check_inode_write(struct dentry *dentry) {
     __u32 dev = 0;
     __u64 ino = 0;
-    int ret = check_fs_seal(dentry, is_write, 0, &dev, &ino);
+    int ret = check_fs_seal(dentry, 1, &dev, &ino);
     if (ret != 0) {
         return ret < 0 ? ret : 0;
     }
-    __u32 rule = lookup_fs_rule(dentry, &dev, &ino);
-    if (rule == FS_RULE_DENY || (is_write && rule == FS_RULE_RO)) {
+    __u32 rule = lookup_fs_rule(0, dentry, &dev, &ino);
+    if (rule == FS_RULE_DENY || rule == FS_RULE_RO) {
         emit_event(EVT_DENY_FS, rule, dev, ino);
         return -EACCES;
     }
@@ -769,13 +707,13 @@ static __always_inline int check_dentry_access(struct dentry *dentry, int is_wri
 }
 
 // Allowlist check for path-based hooks: anything not granted is denied.
-static __always_inline int check_path_access(struct vfsmount *mnt, struct dentry *dentry, int is_write, int exec) {
+static __always_inline int check_path_access(struct vfsmount *mnt, struct dentry *dentry, int is_write) {
     if (!dentry) {
         return 0;
     }
     __u32 dev = 0;
     __u64 ino = 0;
-    int ret = check_fs_seal(dentry, is_write, exec, &dev, &ino);
+    int ret = check_fs_seal(dentry, is_write, &dev, &ino);
     if (ret != 0) {
         return ret < 0 ? ret : 0;
     }
@@ -802,12 +740,14 @@ static __always_inline int check_dir_child(const struct path *dir, struct dentry
     }
     struct vfsmount *mnt = 0;
     CORE_READ(mnt, dir, mnt);
-    return check_path_access(mnt, dentry, 1, 0);
+    return check_path_access(mnt, dentry, 1);
 }
 
 // Mounting over a path needs write access to it. Propagation changes and
 // read-only remounts never widen access.
-static __always_inline int check_mount_target(const struct path *path, unsigned long flags) {
+static __always_inline int check_mount_target(
+    const struct seal_config *cfg, const struct path *path, unsigned long flags
+) {
     if (!path) {
         return 0;
     }
@@ -816,10 +756,6 @@ static __always_inline int check_mount_target(const struct path *path, unsigned 
     CORE_READ(target, path, dentry);
     CORE_READ(mnt, path, mnt);
     if (!target) {
-        return 0;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
         return 0;
     }
     __u32 dev = 0;
@@ -833,7 +769,7 @@ static __always_inline int check_mount_target(const struct path *path, unsigned 
         return 0;
     }
     const struct policy_config *pcfg = get_policy_cfg();
-    if (!pcfg || !pcfg->fs_enabled || current_is_launching()) {
+    if (!pcfg || !pcfg->fs_enabled || in_shim_setup()) {
         return 0;
     }
     __u32 rule = lookup_path_rule(mnt, target, &dev, &ino);
@@ -862,9 +798,8 @@ static __always_inline int check_mount_target(const struct path *path, unsigned 
 SEC("lsm/bpf")
 int openshell_lsm_bpf(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active) {
         __u32 k0 = 0;
@@ -875,18 +810,7 @@ int openshell_lsm_bpf(unsigned long long *ctx) {
         __u32 k1 = 1;
         __u32 *rec_parent = bpf_map_lookup_elem(&shim_id, &k1);
         if (rec_parent && *rec_parent == 0) {
-            struct task_struct *cur = bpf_get_current_task_btf();
-            if (cur) {
-                struct task_struct *parent = 0;
-                CORE_READ(parent, cur, real_parent);
-                if (parent) {
-                    pid_t ptgid = 0;
-                    CORE_READ(ptgid, parent, tgid);
-                    if (ptgid > 0) {
-                        *rec_parent = (__u32)ptgid;
-                    }
-                }
-            }
+            *rec_parent = real_parent_tgid(bpf_get_current_task_btf());
         }
         return 0;
     }
@@ -900,9 +824,8 @@ int openshell_lsm_bpf(unsigned long long *ctx) {
 SEC("lsm/ptrace_access_check")
 int openshell_lsm_ptrace(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     struct task_struct *child = (struct task_struct *)ctx[0];
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active) {
@@ -937,9 +860,8 @@ int openshell_lsm_ptrace(unsigned long long *ctx) {
 SEC("lsm/perf_event_alloc")
 int openshell_lsm_perf(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active || current_is_shim(cfg)) {
         return 0;
@@ -951,11 +873,10 @@ int openshell_lsm_perf(unsigned long long *ctx) {
 SEC("lsm/task_kill")
 int openshell_lsm_task_kill(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[4]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg) {
         return 0;
     }
     struct task_struct *target = (struct task_struct *)ctx[0];
@@ -969,9 +890,8 @@ int openshell_lsm_task_kill(unsigned long long *ctx) {
 SEC("lsm/task_setrlimit")
 int openshell_lsm_task_setrlimit(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active || current_is_shim(cfg)) {
         return 0;
@@ -987,15 +907,14 @@ int openshell_lsm_task_setrlimit(unsigned long long *ctx) {
 SEC("lsm/socket_create")
 int openshell_lsm_socket_create(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[4]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     int kern = (int)ctx[3];
     if (kern != 0) {
         return 0;
     }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg) {
         return 0;
     }
     int family = (int)ctx[0];
@@ -1013,71 +932,46 @@ int openshell_lsm_socket_create(unsigned long long *ctx) {
     return 0;
 }
 
-static __always_inline int is_protected_runtime_sb(const struct seal_config *cfg, dev_t s_dev) {
-    return (cfg->runtime_sb_dev != 0 && s_dev == cfg->runtime_sb_dev) ||
-           (cfg->runtime_root_dev != 0 && s_dev == cfg->runtime_root_dev) ||
-           (cfg->runtime_tls_dev != 0 && s_dev == cfg->runtime_tls_dev) ||
-           (cfg->runtime_providers_dev != 0 && s_dev == cfg->runtime_providers_dev) ||
-           (cfg->state_sb_dev != 0 && s_dev == cfg->state_sb_dev);
+static __always_inline int check_mount_superblock(const struct seal_config *cfg, struct super_block *sb) {
+    dev_t dev = 0;
+    if (!sb || CORE_READ(dev, sb, s_dev))
+        return 0;
+    if (private_runtime_dev(cfg, dev) || runtime_files_dev(cfg, dev) ||
+        (dev && dev == cfg->runtime_root_dev)) {
+        emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, dev, 0);
+        return -EPERM;
+    }
+    return 0;
 }
 
 SEC("lsm/sb_remount")
 int openshell_lsm_sb_remount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
-        return 0;
-    }
-    struct super_block *sb = (struct super_block *)ctx[0];
-    if (!sb) {
-        return 0;
-    }
-    dev_t s_dev = 0;
-    CORE_READ(s_dev, sb, s_dev);
-    if (is_protected_runtime_sb(cfg, s_dev)) {
-        emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, (__u32)s_dev, 0);
-        return -EPERM;
-    }
-    return 0;
+    const struct seal_config *cfg = workload_seal();
+    return cfg ? check_mount_superblock(cfg, (struct super_block *)ctx[0]) : 0;
 }
 
 SEC("lsm/sb_umount")
 int openshell_lsm_sb_umount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
-        return 0;
-    }
+    const struct seal_config *cfg = workload_seal();
     struct vfsmount *mnt = (struct vfsmount *)ctx[0];
-    if (!mnt) {
+    if (!cfg || !mnt)
         return 0;
-    }
     struct super_block *sb = 0;
     CORE_READ(sb, mnt, mnt_sb);
-    if (!sb) {
-        return 0;
-    }
-    dev_t s_dev = 0;
-    CORE_READ(s_dev, sb, s_dev);
-    if (is_protected_runtime_sb(cfg, s_dev)) {
-        emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, (__u32)s_dev, 0);
-        return -EPERM;
-    }
-    return 0;
+    return check_mount_superblock(cfg, sb);
 }
 
 SEC("lsm/locked_down")
 int openshell_lsm_locked_down(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active || current_is_shim(cfg)) {
         return 0;
@@ -1105,15 +999,13 @@ static __always_inline int guest_device(umode_t mode, dev_t dev) {
 SEC("lsm/file_open")
 int openshell_lsm_file_open(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     struct file *file = (struct file *)ctx[0];
     if (!file) {
         return 0;
     }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (cfg && cfg->active && !current_is_shim_or_guest_init(cfg)) {
+    if (workload_seal()) {
         struct inode *inode = 0;
         CORE_READ(inode, file, f_inode);
         if (inode) {
@@ -1139,7 +1031,7 @@ int openshell_lsm_file_open(unsigned long long *ctx) {
     struct vfsmount *mnt = 0;
     CORE_READ(dentry, file, f_path.dentry);
     CORE_READ(mnt, file, f_path.mnt);
-    return check_path_access(mnt, dentry, is_write, 0);
+    return check_path_access(mnt, dentry, is_write);
 }
 
 static __always_inline unsigned int socket_net_inum(struct socket *sock) {
@@ -1159,8 +1051,8 @@ static __always_inline int socket_option(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
     if (ret)
         return ret;
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg))
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg)
         return 0;
     unsigned int inum = socket_net_inum((struct socket *)ctx[0]);
     if (!inum)
@@ -1187,11 +1079,10 @@ int openshell_lsm_getsockopt(unsigned long long *ctx) {
 SEC("lsm/file_ioctl")
 int openshell_lsm_file_ioctl(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || cfg->init_net_inum == 0 || current_is_shim_or_guest_init(cfg)) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg || cfg->init_net_inum == 0) {
         return 0;
     }
     struct file *file = (struct file *)ctx[0];
@@ -1235,90 +1126,49 @@ int openshell_lsm_file_ioctl(unsigned long long *ctx) {
     }
 }
 
-// The last context slot follows the hook's arguments and carries the prior verdict.
-static __always_inline int check_inode_mutation(unsigned long long *ctx, unsigned long long prior) {
-    int ret = prior_verdict(prior);
-    return ret ? ret : check_dentry_access((struct dentry *)ctx[1], 1);
-}
+// Single-dentry inode hooks all pass the target in slot 1. The prior
+// verdict follows the hook's arguments (include/linux/lsm_hook_defs.h).
+#define INODE_MUTATION(hook, nargs)                                    \
+    SEC("lsm/" #hook)                                                  \
+    int openshell_lsm_##hook(unsigned long long *ctx) {                \
+        int ret = prior_verdict(ctx[nargs]);                           \
+        return ret ? ret : check_inode_write((struct dentry *)ctx[1]); \
+    }
 
-SEC("lsm/inode_create")
-int openshell_lsm_inode_create(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[3]);
-}
-
-SEC("lsm/inode_unlink")
-int openshell_lsm_inode_unlink(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[2]);
-}
+INODE_MUTATION(inode_create, 3)
+INODE_MUTATION(inode_unlink, 2)
+INODE_MUTATION(inode_setattr, 3)
+INODE_MUTATION(inode_setxattr, 6)
+INODE_MUTATION(inode_removexattr, 3)
+INODE_MUTATION(inode_mkdir, 3)
+INODE_MUTATION(inode_rmdir, 2)
+INODE_MUTATION(inode_symlink, 3)
 
 SEC("lsm/inode_rename")
 int openshell_lsm_inode_rename(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[4]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    struct dentry *old_dentry = (struct dentry *)ctx[1];
-    int rc = check_dentry_access(old_dentry, 1);
-    if (rc != 0) {
-        return rc;
-    }
-    struct dentry *new_dentry = (struct dentry *)ctx[3];
-    return check_dentry_access(new_dentry, 1);
-}
-
-SEC("lsm/inode_setattr")
-int openshell_lsm_inode_setattr(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[3]);
-}
-
-SEC("lsm/inode_setxattr")
-int openshell_lsm_inode_setxattr(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[6]);
-}
-
-SEC("lsm/inode_removexattr")
-int openshell_lsm_inode_removexattr(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[3]);
+    ret = check_inode_write((struct dentry *)ctx[1]);
+    return ret ? ret : check_inode_write((struct dentry *)ctx[3]);
 }
 
 SEC("lsm/inode_link")
 int openshell_lsm_inode_link(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    struct dentry *old_dentry = (struct dentry *)ctx[0];
-    int rc = check_dentry_access(old_dentry, 1);
-    if (rc != 0) {
-        return rc;
-    }
-    struct dentry *new_dentry = (struct dentry *)ctx[2];
-    return check_dentry_access(new_dentry, 1);
-}
-
-SEC("lsm/inode_mkdir")
-int openshell_lsm_inode_mkdir(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[3]);
-}
-
-SEC("lsm/inode_rmdir")
-int openshell_lsm_inode_rmdir(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[2]);
-}
-
-SEC("lsm/inode_symlink")
-int openshell_lsm_inode_symlink(unsigned long long *ctx) {
-    return check_inode_mutation(ctx, ctx[3]);
+    ret = check_inode_write((struct dentry *)ctx[0]);
+    return ret ? ret : check_inode_write((struct dentry *)ctx[2]);
 }
 
 SEC("lsm/inode_mknod")
 int openshell_lsm_inode_mknod(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[4]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg) {
         return 0;
     }
     umode_t mode = (umode_t)ctx[2];
@@ -1328,18 +1178,16 @@ int openshell_lsm_inode_mknod(unsigned long long *ctx) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, 0, (__u64)mode);
         return -EPERM;
     }
-    struct dentry *dentry = (struct dentry *)ctx[1];
-    return check_dentry_access(dentry, 1);
+    return check_inode_write((struct dentry *)ctx[1]);
 }
 
 SEC("lsm/move_mount")
 int openshell_lsm_move_mount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
-    if (!cfg || !cfg->active || current_is_shim_or_guest_init(cfg)) {
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg) {
         return 0;
     }
     const struct path *from_path = (const struct path *)ctx[0];
@@ -1355,7 +1203,7 @@ int openshell_lsm_move_mount(unsigned long long *ctx) {
             }
         }
     }
-    return check_mount_target((const struct path *)ctx[1], MS_MOVE);
+    return check_mount_target(cfg, (const struct path *)ctx[1], MS_MOVE);
 }
 
 // Check the kernel copy of the filesystem name before get_tree can acquire
@@ -1369,84 +1217,59 @@ static __always_inline int workload_filesystem(const char *type) {
 SEC("lsm/sb_mount")
 int openshell_lsm_sb_mount(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[5]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
-    const struct seal_config *cfg = get_seal_cfg();
+    const struct seal_config *cfg = workload_seal();
+    if (!cfg)
+        return 0;
     unsigned long flags = (unsigned long)ctx[3];
-    if (cfg && cfg->active && !current_is_shim_or_guest_init(cfg) &&
-        !(flags & (MS_REMOUNT | MS_BIND | MS_MOVE | MS_SHARED | MS_PRIVATE |
-                   MS_SLAVE | MS_UNBINDABLE)) &&
+    if (!(flags & (MS_REMOUNT | MS_BIND | MS_MOVE | MS_SHARED | MS_PRIVATE |
+                    MS_SLAVE | MS_UNBINDABLE)) &&
         !workload_filesystem((const char *)ctx[2])) {
         emit_event(EVT_DENY_SEAL, SEAL_REASON_MOUNT, 0, 0);
         return -EPERM;
     }
-    return check_mount_target((const struct path *)ctx[1], flags);
+    return check_mount_target(cfg, (const struct path *)ctx[1], flags);
 }
 
-static __always_inline int check_path_mutation(unsigned long long *ctx, unsigned long long prior) {
-    int ret = prior_verdict(prior);
-    return ret ? ret : check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
-}
+// Path hooks carry the parent mount in slot 0 as well as the child in slot 1.
+#define PATH_MUTATION(hook, nargs)                                                                \
+    SEC("lsm/" #hook)                                                                             \
+    int openshell_lsm_##hook(unsigned long long *ctx) {                                           \
+        int ret = prior_verdict(ctx[nargs]);                                                      \
+        return ret ? ret : check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]); \
+    }
 
-SEC("lsm/path_mknod")
-int openshell_lsm_path_mknod(unsigned long long *ctx) {
-    return check_path_mutation(ctx, ctx[4]);
-}
-
-SEC("lsm/path_mkdir")
-int openshell_lsm_path_mkdir(unsigned long long *ctx) {
-    return check_path_mutation(ctx, ctx[3]);
-}
-
-SEC("lsm/path_rmdir")
-int openshell_lsm_path_rmdir(unsigned long long *ctx) {
-    return check_path_mutation(ctx, ctx[2]);
-}
-
-SEC("lsm/path_unlink")
-int openshell_lsm_path_unlink(unsigned long long *ctx) {
-    return check_path_mutation(ctx, ctx[2]);
-}
-
-SEC("lsm/path_symlink")
-int openshell_lsm_path_symlink(unsigned long long *ctx) {
-    return check_path_mutation(ctx, ctx[3]);
-}
+PATH_MUTATION(path_mknod, 4)
+PATH_MUTATION(path_mkdir, 3)
+PATH_MUTATION(path_rmdir, 2)
+PATH_MUTATION(path_unlink, 2)
+PATH_MUTATION(path_symlink, 3)
 
 SEC("lsm/path_link")
 int openshell_lsm_path_link(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[3]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct path *new_dir = (const struct path *)ctx[1];
     ret = check_dir_child(new_dir, (struct dentry *)ctx[0]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child(new_dir, (struct dentry *)ctx[2]);
+    return ret ? ret : check_dir_child(new_dir, (struct dentry *)ctx[2]);
 }
 
 SEC("lsm/path_rename")
 int openshell_lsm_path_rename(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[5]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     ret = check_dir_child((const struct path *)ctx[0], (struct dentry *)ctx[1]);
-    if (ret != 0) {
-        return ret;
-    }
-    return check_dir_child((const struct path *)ctx[2], (struct dentry *)ctx[3]);
+    return ret ? ret : check_dir_child((const struct path *)ctx[2], (struct dentry *)ctx[3]);
 }
 
 SEC("lsm/path_truncate")
 int openshell_lsm_path_truncate(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct path *path = (const struct path *)ctx[0];
     if (!path) {
         return 0;
@@ -1455,73 +1278,65 @@ int openshell_lsm_path_truncate(unsigned long long *ctx) {
     struct dentry *dentry = 0;
     CORE_READ(mnt, path, mnt);
     CORE_READ(dentry, path, dentry);
-    return check_path_access(mnt, dentry, 1, 0);
+    return check_path_access(mnt, dentry, 1);
 }
 
 // ---------------------------------------------------------------------------
 // Plane 3: Workload process rules & kernel-sourced lineage/telemetry
 // ---------------------------------------------------------------------------
 
+// Both the exec check and the successful-exec tracepoint identify the
+// executable by its inode, independent of the path used to open it.
+static __always_inline struct file *exec_file(struct linux_binprm *bprm, struct inode_key *key) {
+    struct file *file = 0;
+    struct inode *inode = 0;
+    struct super_block *sb = 0;
+    if (bprm && !CORE_READ(file, bprm, file) && file &&
+        !CORE_READ(inode, file, f_inode) && inode) {
+        key->ino = inode_number(inode);
+        if (!CORE_READ(sb, inode, i_sb) && sb)
+            CORE_READ(key->dev, sb, s_dev);
+    }
+    return file;
+}
+
 SEC("lsm/bprm_check_security")
 int openshell_lsm_bprm_check(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[1]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active || current_is_shim(cfg)) {
         return 0;
     }
-    struct linux_binprm *bprm = (struct linux_binprm *)ctx[0];
-    if (!bprm) {
-        return 0;
-    }
-    struct file *file = 0;
-    CORE_READ(file, bprm, file);
-    if (!file) {
-        return 0;
-    }
-    struct dentry *dentry = 0;
-    CORE_READ(dentry, file, f_path.dentry);
-    struct inode *inode = 0;
-    CORE_READ(inode, file, f_inode);
-    __u32 dev = 0;
-    __u64 ino = 0;
-    if (inode) {
-        struct super_block *sb = 0;
-        CORE_READ(sb, inode, i_sb);
-        if (sb) {
-            dev_t s_dev = 0;
-            CORE_READ(s_dev, sb, s_dev);
-            dev = (__u32)s_dev;
-        }
-        unsigned long i_ino = 0;
-        CORE_READ(i_ino, inode, i_ino);
-        ino = (__u64)i_ino;
+    // The ELF handler opens PT_INTERP through file_open before credentials
+    // commit. It does not run a separate bprm check for that interpreter.
+    struct task_lineage *meta = current_lineage();
+    if (meta && meta->phase == SHIM_SETUP) {
+        meta->phase = SHIM_EXEC;
     }
 
-    if (dev != 0 &&
-        ((cfg->runtime_tls_dev != 0 && dev == cfg->runtime_tls_dev) ||
-         (cfg->runtime_providers_dev != 0 && dev == cfg->runtime_providers_dev))) {
-        emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, dev, ino);
+    struct inode_key key = {};
+    struct file *file = exec_file((struct linux_binprm *)ctx[0], &key);
+    if (!file)
+        return 0;
+    if (runtime_files_dev(cfg, key.dev)) {
+        emit_event(EVT_DENY_SEAL, SEAL_REASON_RUNTIME_FS, key.dev, key.ino);
         return -EACCES;
     }
 
-    // The launcher opened the executable before entering the workload.
-    // Enforce policy for every interpreter while protecting the child from
-    // ptrace until the kernel commits the new credentials.
+    struct dentry *dentry = 0;
+    CORE_READ(dentry, file, f_path.dentry);
     struct vfsmount *exec_mnt = 0;
     CORE_READ(exec_mnt, file, f_path.mnt);
-    return check_path_access(exec_mnt, dentry, 0, 1);
+    return check_path_access(exec_mnt, dentry, 0);
 }
 
 SEC("lsm/bprm_committed_creds")
 int openshell_lsm_committed(unsigned long long *ctx) {
-    struct task_struct *cur = bpf_get_current_task_btf();
-    if (cur) {
-        struct task_lineage *meta = bpf_task_storage_get(&task_meta, cur, 0, 0);
-        if (meta)
-            meta->flags &= ~TASK_FLAG_SHIM_LAUNCHING;
+    struct task_lineage *meta = current_lineage();
+    if (meta && meta->phase == SHIM_EXEC) {
+        meta->phase = WORKLOAD;
     }
     return 0;
 }
@@ -1529,9 +1344,8 @@ int openshell_lsm_committed(unsigned long long *ctx) {
 SEC("lsm/task_alloc")
 int openshell_lsm_task_alloc(unsigned long long *ctx) {
     int ret = prior_verdict(ctx[2]);
-    if (ret != 0) {
+    if (ret)
         return ret;
-    }
     const struct seal_config *cfg = get_seal_cfg();
     if (!cfg || !cfg->active) {
         return 0;
@@ -1548,20 +1362,16 @@ int openshell_lsm_task_alloc(unsigned long long *ctx) {
         0,
         BPF_LOCAL_STORAGE_GET_F_CREATE
     );
-    if (meta) {
-        meta->parent_tgid = parent_tgid;
-        // Only same-process threads of the shim inherit TASK_FLAG_SHIM.
-        // Forked children of the shim get TASK_FLAG_SHIM_LAUNCHING during the
-        // pre_exec window until bprm_committed_creds clears it.
-        if (is_shim_tgid(cfg, parent_tgid)) {
-            if (clone_flags & CLONE_THREAD) {
-                meta->flags = TASK_FLAG_SHIM;
-            } else {
-                meta->flags = TASK_FLAG_WORKLOAD | TASK_FLAG_SHIM_LAUNCHING;
-            }
-        } else {
-            meta->flags = TASK_FLAG_WORKLOAD;
-        }
+    int shim = is_shim_tgid(cfg, parent_tgid);
+    if (!meta) {
+        // Never launch an unprotected child if task storage is exhausted.
+        return shim && !(clone_flags & CLONE_THREAD) ? -ENOMEM : 0;
+    }
+    meta->parent_tgid = parent_tgid;
+    if (shim) {
+        meta->phase = (clone_flags & CLONE_THREAD) ? SHIM_THREAD : SHIM_SETUP;
+    } else {
+        meta->phase = WORKLOAD;
     }
     return 0;
 }
@@ -1569,30 +1379,17 @@ int openshell_lsm_task_alloc(unsigned long long *ctx) {
 // Both tracepoints execute in the subject task. task_free can run much
 // later in an unrelated RCU worker, and bprm_check can precede a failed exec.
 static __always_inline int workload_event(void) {
-    struct task_struct *task = bpf_get_current_task_btf();
-    if (!task)
-        return 0;
-    struct task_lineage *meta = bpf_task_storage_get(&task_meta, task, 0, 0);
-    return meta && meta->flags == TASK_FLAG_WORKLOAD;
+    struct task_lineage *meta = current_lineage();
+    return meta && meta->phase == WORKLOAD;
 }
 
 SEC("tp_btf/sched_process_exec")
 int openshell_exec(unsigned long long *ctx) {
     if (!workload_event())
         return 0;
-    struct linux_binprm *bprm = (struct linux_binprm *)ctx[2];
-    struct file *file = 0;
-    struct inode *inode = 0;
-    struct super_block *sb = 0;
-    unsigned long ino = 0;
-    dev_t dev = 0;
-    if (bprm && !CORE_READ(file, bprm, file) && file &&
-        !CORE_READ(inode, file, f_inode) && inode) {
-        CORE_READ(ino, inode, i_ino);
-        if (!CORE_READ(sb, inode, i_sb) && sb)
-            CORE_READ(dev, sb, s_dev);
-    }
-    emit_event(EVT_EXEC, 0, dev, ino);
+    struct inode_key key = {};
+    exec_file((struct linux_binprm *)ctx[2], &key);
+    emit_event(EVT_EXEC, 0, key.dev, key.ino);
     return 0;
 }
 
