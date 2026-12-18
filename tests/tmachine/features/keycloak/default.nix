@@ -57,12 +57,6 @@ let
   # to without cluster DNS (k3s-setup.sh).
   host = "keycloak.keycloak.svc.cluster.local";
   address = "10.43.15.80";
-  fill =
-    file:
-    pkgs.replaceVars file {
-      inherit address host;
-      image = image.ref;
-    };
   tls = pkgs.runCommand "openshell-test-keycloak-tls" {
     nativeBuildInputs = [ pkgs.openssl ];
   } (builtins.readFile ./generate-tls.sh);
@@ -103,10 +97,15 @@ let
     ];
     kubernetes = {
       namespace = "keycloak";
-      manifests = [ (fill ./k3s.yaml) ];
+      manifests = [
+        (pkgs.replaceVars ./k3s.yaml {
+          inherit address host;
+          image = image.ref;
+        })
+      ];
       images = [ image ];
       ready = [ "deployment/keycloak" ];
-      setup = fill ./k3s-setup.sh;
+      setup = pkgs.replaceVars ./k3s-setup.sh { inherit address host; };
       # The gateway trusts only the Keycloak CA for its own outbound TLS,
       # which covers OIDC discovery and the provider refresh token endpoint.
       values.server = {
