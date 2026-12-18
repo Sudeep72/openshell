@@ -69,14 +69,15 @@ may reach these endpoints:
 
 | Listener | Accepted exposure |
 | --- | --- |
-| Envoy admin, TCP 15000 | Server information, cluster/endpoint topology in configuration dumps, logging controls, and proxy shutdown |
+| Envoy admin, TCP 15000 | `/server_info` and `/config_dump` expose proxy information and cluster/endpoint topology; `/logging` and `/quitquitquit` can change logging or stop the proxy |
 | Istio agent, TCP 15020/15021 | Agent metrics and readiness endpoints |
 | Envoy metrics, TCP 15090 | Proxy metrics |
 
-Treat proxy configuration metadata as visible to the workload, and assume a
-workload can disrupt its own proxy. Do not place unrelated credentials or
-sensitive application data in proxy configuration. The required boundary is that
-workload ingress and egress remain supervisor-mediated, including attempts to
+Enabling the sidecar option accepts this exposure. A workload can read its own
+proxy's `/config_dump` and may disrupt its own proxy through management operations. These endpoints do not require the proxy's ServiceAccount token.
+The topology they expose can describe services outside the sandbox. Do not place
+unrelated credentials or sensitive application data in proxy configuration.
+The required boundary is that workload ingress and egress remain supervisor-mediated, including attempts to
 use the proxy as a forwarding path. The verification suite records read-only
 management probes without exporting configuration dumps or invoking shutdown;
 management visibility is not an isolation guarantee provided by this option.
@@ -143,14 +144,18 @@ queries are served through the supervisor connection, and the resolver accepts
 only sockets registered by the sandbox's mediation layer. The injected proxy's
 own DNS sockets are not registered there. The proxy also needs Istiod before the
 mesh connection used by supervisor traffic is available, so reusing that path
-would introduce a bootstrap dependency cycle. The alias supplies Istiod's Service IP without opening
-another DNS path; Istio still verifies the server using its hostname and CA.
+would introduce a bootstrap dependency cycle. The alias supplies Istiod's Service
+IP without opening another DNS path; Istio still verifies the server using its
+hostname and CA.
 
-This is an OpenShell bootstrap constraint, not an Istio requirement to use IPs.
-A DNS-based deployment would need a separate resolver configuration for the proxy
-and narrowly scoped DNS egress, independently of the workload's resolver. This
-example does not provide that additional path. If the Istiod Service is recreated
-with a different IP, update the alias in the gateway values before starting or
+The IP alias is a constraint of this configuration, not a requirement of Istio
+or the trusted-sidecar contract. A DNS-based alternative would need to configure
+the proxy to use a bootstrap resolver independently of the workload's virtual
+resolver and permit narrowly scoped DNS egress. It would also need to verify that
+workload processes cannot use that path to bypass supervisor policy. The current
+example does not implement or validate that alternative; enabling ordinary
+cluster DNS on the workload Pod is not a substitute. If the Istiod Service is
+recreated with a different IP, update the alias in the gateway values before starting or
 restarting affected sandboxes. Existing proxy processes may need replacement to
 pick up the new mapping.
 
