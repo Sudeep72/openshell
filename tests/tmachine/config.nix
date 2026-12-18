@@ -167,6 +167,7 @@ let
     driver-config = containerBases;
     ipv6 = [ "ubuntu-k3s" ];
     keycloak = containerBases;
+    mcp-conformance = [ "ubuntu-k3s" ];
     middleware-http-hooks = dockerBases;
     oidc = dockerBases;
     otlp = podmanBases;
