@@ -38,7 +38,7 @@ pub const RUNTIME_TLS_DIR: &str = "/run/openshell/tls";
 /// Where the workload sees the CA material.
 pub const WORKLOAD_TLS_DIR: &str = "/etc/openshell-tls";
 /// Runtime-owned managed provider config root, bind-mounted read-only onto
-/// `/run/openshell` inside the workload (containing `providers -> .generations/g<N>`).
+/// `/run/openshell` inside the workload.
 pub const RUNTIME_PROVIDERS_DIR: &str = "/run/openshell/providers-root";
 /// Where the workload mounts the read-only managed provider root.
 pub const WORKLOAD_PROVIDERS_ROOT: &str = "/run/openshell";
@@ -463,7 +463,7 @@ impl PrivilegedRuntime {
     }
 
     /// Stage a complete generation of non-secret managed provider config files
-    /// outside the published `/run/openshell/providers` symlink tree.
+    /// outside the published `/run/openshell/providers` directory.
     ///
     /// Call [`StagedProviderGeneration::commit`] to flip `providers` atomically
     /// to the staged generation, or drop the guard to clean up without
