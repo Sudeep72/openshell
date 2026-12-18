@@ -2,10 +2,50 @@
 
 //! Requires a gateway configured for privileged VMs and the Ubuntu base image.
 
-use testkit::Context;
+use testkit::{Context, policy};
 
 fn main() -> std::process::ExitCode {
     testkit::main()
+}
+
+/// Guest root can write to the workspace with the driver's original permissions.
+#[testkit::test]
+async fn guest_root_can_write_to_the_workspace(cx: &mut Context) -> testkit::Result {
+    let mut policy = policy::base();
+    policy.process = None;
+    let output = cx
+        .cli_sandbox("ws")
+        .image(testkit::base_image())
+        .args(["--privileged", "--no-keep"])
+        .policy_yaml(policy::to_yaml(&policy)?)
+        .command([
+            "sh",
+            "-ec",
+            r#"
+                test "$(id -u)" = 0
+                stat -c '/sandbox uid=%u gid=%g mode=%a' /sandbox
+                file=$(mktemp /sandbox/workspace.XXXXXX)
+                echo written > "$file"
+                test "$(cat "$file")" = written
+                rm "$file"
+            "#,
+        ])
+        .run()
+        .await?
+        .success()?;
+    let metadata = output
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("/sandbox uid="))
+        .ok_or_else(|| testkit::Error::msg("missing workspace metadata"))?;
+    eprintln!("{metadata}");
+    if cx.compute_driver().await? == "kubernetes" {
+        testkit::ensure!(
+            !metadata.starts_with("/sandbox uid=0 ") && metadata.ends_with("mode=700"),
+            "expected a non-root workspace with mode 0700, got {metadata}"
+        );
+    }
+    Ok(())
 }
 
 /// The initial shell may start only if policy allows its ELF interpreter,
