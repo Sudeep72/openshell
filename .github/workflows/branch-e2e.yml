@@ -417,7 +417,7 @@ jobs:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
 
   # Run the workloads suite (tests/suites/workloads) on tmachine: real tools
-  # doing realistic tasks in sandboxes. Its result is not a required gate.
+  # doing realistic tasks in sandboxes.
   workloads-integration:
     needs: [pr_metadata, prepare-integration]
     if: needs.pr_metadata.outputs.run_integration == 'true'
@@ -439,6 +439,7 @@ jobs:
       - pr_metadata
       - conformance-integration
       - continuity-integration
+      - workloads-integration
       - feature-specific-integration
       - driver-specific-integration
       - destructive-integration

@@ -221,7 +221,7 @@ One opt-in label enables the long-running E2E suites:
   (`tests/suites/workloads`), in `Branch E2E Checks`
 
 `Branch E2E Checks` builds each generic multi-architecture artifact set once and fans out enabled suites in parallel. Each lane depends only on the artifact categories it consumes, and reuses the prebuilt gateway, CLI and test binaries instead of compiling them in test jobs.
-The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow. The workloads suite is not part of it.
+The `OpenShell / E2E` required status is evaluated from the `Core E2E result` job inside that workflow.
 
 The continuity suites (`tests/suites/continuity`) check that state created before
 a disruption survives it. Each continuity suite in `tests/suites/ci-matrix.yaml`
