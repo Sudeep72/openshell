@@ -7,9 +7,6 @@
 # when cross-compiling) and then builds the image from the prebuilt binary. This
 # mirrors CI and is faster than compiling inside Docker on every rebuild because
 # the host's cargo target cache and sccache are reused across iterations.
-# Image names carry docker.io/ because Podman lists local images fully
-# qualified, and k3d image import matches the requested name exactly apart
-# from stripping that prefix for Docker.
 #
 # Run from repo root:
 #   mise run helm:skaffold:dev
@@ -26,7 +23,7 @@ build:
   tagPolicy:
     gitCommit: {}
   artifacts:
-    - image: docker.io/openshell/gateway
+    - image: gateway
       context: ../../..
       custom:
         buildCommand: tasks/scripts/skaffold-build-image.sh
@@ -40,7 +37,7 @@ build:
             - tasks/scripts/docker-build-image.sh
             - tasks/scripts/skaffold-build-image.sh
             - tasks/scripts/stage-prebuilt-binaries.sh
-    - image: docker.io/openshell/supervisor
+    - image: supervisor
       context: ../../..
       custom:
         buildCommand: tasks/scripts/skaffold-build-image.sh
@@ -54,7 +51,7 @@ build:
             - tasks/scripts/docker-build-image.sh
             - tasks/scripts/skaffold-build-image.sh
             - tasks/scripts/stage-prebuilt-binaries.sh
-    - image: docker.io/openshell/sandbox
+    - image: sandbox
       context: ../../..
       custom:
         buildCommand: tasks/scripts/skaffold-build-image.sh
@@ -138,13 +135,13 @@ deploy:
           # Skaffold supplies complete image repositories. Clear the chart's
           # shared registry so these values are used verbatim.
           global.image.registry: ''
-          gateway.image.repository: '{{.IMAGE_REPO_docker_io_openshell_gateway}}'
-          gateway.image.tag: '{{.IMAGE_TAG_docker_io_openshell_gateway}}'
-          supervisor.image.repository: '{{.IMAGE_REPO_docker_io_openshell_supervisor}}'
-          supervisor.image.tag: '{{.IMAGE_TAG_docker_io_openshell_supervisor}}'
-          sandboxRuntime.image.repository: '{{.IMAGE_REPO_docker_io_openshell_sandbox}}'
-          sandboxRuntime.image.tag: '{{.IMAGE_TAG_docker_io_openshell_sandbox}}'
-          gatewayConfig.openshell\.drivers\.kubernetes.supervisor_image: '{{.IMAGE_REPO_docker_io_openshell_supervisor}}:{{.IMAGE_TAG_docker_io_openshell_supervisor}}'
+          gateway.image.repository: '{{.IMAGE_REPO_gateway}}'
+          gateway.image.tag: '{{.IMAGE_TAG_gateway}}'
+          supervisor.image.repository: '{{.IMAGE_REPO_supervisor}}'
+          supervisor.image.tag: '{{.IMAGE_TAG_supervisor}}'
+          sandboxRuntime.image.repository: '{{.IMAGE_REPO_sandbox}}'
+          sandboxRuntime.image.tag: '{{.IMAGE_TAG_sandbox}}'
+          gatewayConfig.openshell\.drivers\.kubernetes.supervisor_image: '{{.IMAGE_REPO_supervisor}}:{{.IMAGE_TAG_supervisor}}'
 profiles:
   # Full HA test path: installs Envoy Gateway and layers both HA replicas and
   # Gateway API routing values onto the OpenShell release.

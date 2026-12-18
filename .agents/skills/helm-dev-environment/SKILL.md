@@ -35,6 +35,11 @@ after Ctrl-C. Use the steps below to run them separately or to change options.
 
 ---
 
+Mise sets `SKAFFOLD_DEFAULT_REPO` to `localhost/openshell` so k3d can match
+Podman's fully qualified image names. Override it with, for example,
+`SKAFFOLD_DEFAULT_REPO=localhost:5001/team mise run gateway`. Skaffold builds
+from the checkout and loads images directly into k3d. No registry service is required.
+
 ## Startup
 
 ### 1. Create the cluster
