@@ -8,6 +8,8 @@
 # the host's cargo target cache and sccache are reused across iterations.
 # OPENSHELL_IMAGE_TAG=dev keeps Skaffold's changing image tag out of the
 # compiled binaries; the chart sets the supervisor and sandbox images.
+# OPENSHELL_CARGO_INCREMENTAL=1 builds release binaries incrementally without
+# sccache, so a one-line gateway change rebuilds in seconds instead of minutes.
 #
 # Run from repo root:
 #   mise run helm:skaffold:dev
@@ -30,6 +32,7 @@ build:
         buildCommand: |
           CONTAINER_ENGINE_TARGET=local-k8s-cluster \
           OPENSHELL_IMAGE_TAG=dev \
+          OPENSHELL_CARGO_INCREMENTAL=1 \
           IMAGE_NAME="${IMAGE%:*}" \
           IMAGE_TAG="${IMAGE##*:}" \
           tasks/scripts/docker-build-image.sh gateway
@@ -48,6 +51,7 @@ build:
         buildCommand: |
           CONTAINER_ENGINE_TARGET=local-k8s-cluster \
           OPENSHELL_IMAGE_TAG=dev \
+          OPENSHELL_CARGO_INCREMENTAL=1 \
           IMAGE_NAME="${IMAGE%:*}" \
           IMAGE_TAG="${IMAGE##*:}" \
           tasks/scripts/docker-build-image.sh supervisor
@@ -66,6 +70,7 @@ build:
         buildCommand: |
           CONTAINER_ENGINE_TARGET=local-k8s-cluster \
           OPENSHELL_IMAGE_TAG=dev \
+          OPENSHELL_CARGO_INCREMENTAL=1 \
           IMAGE_NAME="${IMAGE%:*}" \
           IMAGE_TAG="${IMAGE##*:}" \
           tasks/scripts/docker-build-image.sh sandbox
